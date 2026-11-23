@@ -18,7 +18,7 @@ parser.add_argument("--model_name",
                     default='llmesr_sasrec',
                     choices=[
                     "llmesr_sasrec", "llmesr_bert4rec", "llmesr_gru4rec",
-                    "llmesr_colmod", "llmesr_intent_colmod"
+                    "llmesr_colmod", "llmesr_intent_colmod", "llmesr_dual_view"
                     ],
                     type=str, 
                     required=False,
@@ -299,9 +299,40 @@ parser.add_argument("--log",
                     action="store_true",
                     help="whether create a new log file")
 
-torch.autograd.set_detect_anomaly(True)
+dual_view = parser.add_argument_group("dual-view model")
+dual_view.add_argument("--dual_view_data_dir", help="handled directory for the dual-view model")
+dual_view.add_argument("--dual_view_interactions", help="timestamped interactions file")
+dual_view.add_argument("--dual_view_artifact", help="frozen dual-view feature and semantic Item table file")
+dual_view.add_argument("--eval_seed", type=int, default=42, help="fixed dual-view evaluation candidate seed")
+dual_view.add_argument("--fusion_dim", type=int, default=64)
+dual_view.add_argument("--dual_view_context", choices=("both", "behavior", "semantic", "none"), default="both")
+dual_view.add_argument("--detach_neighbors", action="store_true")
+dual_view.add_argument("--lambda_cf", type=float, default=0.1)
+dual_view.add_argument("--lambda_consistency", type=float, default=0.1)
+dual_view.add_argument("--cf_max_pairs", type=int, default=32)
+dual_view.add_argument("--cf_positives_per_item", type=int, default=4)
+dual_view.add_argument("--cf_negatives", type=int, default=16)
+dual_view.add_argument("--cf_temperature", type=float, default=0.2)
+dual_view.add_argument("--cf_edge_weight", choices=("log_count", "count", "uniform"), default="log_count")
+dual_view.add_argument("--disable_cf_gate", action="store_true")
+dual_view.add_argument("--cf_gate_view", choices=("both", "behavior", "semantic"), default="both")
+dual_view.add_argument("--cf_gate_reduction", choices=("normalized", "mean"), default="normalized")
+dual_view.add_argument("--cf_gate_target", type=float, default=0.5)
+dual_view.add_argument("--cf_gate_penalty", type=float, default=1.0)
 
 args = parser.parse_args()
+torch.autograd.set_detect_anomaly(args.model_name != "llmesr_dual_view")
+if args.model_name == "llmesr_dual_view":
+    if min(args.max_len, args.hidden_size, args.num_heads, args.fusion_dim, args.train_neg, args.test_neg) < 1:
+        parser.error("Dual-view dimensions and recommendation negative counts must be positive")
+    if args.hidden_size % args.num_heads or args.trm_num < 1 or args.collab_token_num < 0:
+        parser.error("Dual-view attention needs compatible dimensions, positive layers and a nonnegative token count")
+    if min(args.cf_max_pairs, args.cf_positives_per_item, args.cf_negatives) < 1 or not args.cf_temperature > 0:
+        parser.error("Dual-view CF sampling counts and temperature must be positive")
+    if not (args.lambda_cf >= 0 and args.lambda_consistency >= 0 and args.cf_gate_penalty >= 0):
+        parser.error("Dual-view loss coefficients must be nonnegative")
+    if not 0 < args.cf_gate_target < 1:
+        parser.error("The mean CF gate target must be between zero and one")
 if args.use_cross_att:
     args.use_adapter = True
 set_seed(args.seed) # fix the random seed
@@ -333,10 +364,19 @@ def main():
         generator = Seq2SeqGeneratorAllUser(args, logger, device)
     elif args.model_name in ["llmesr_colmod", "llmesr_intent_colmod"]:
         generator = Seq2SeqGeneratorAllUser(args, logger, device)
+    elif args.model_name == "llmesr_dual_view":
+        from generators.dual_view import DualViewGenerator
+
+        generator = DualViewGenerator(args, logger, device)
     else:
         raise ValueError
 
-    trainer = SeqTrainer(args, logger, writer, device, generator)
+    if args.model_name == "llmesr_dual_view":
+        from trainers.dual_view import DualViewTrainer
+
+        trainer = DualViewTrainer(args, logger, writer, device, generator)
+    else:
+        trainer = SeqTrainer(args, logger, writer, device, generator)
 
     if args.do_test:
         trainer.test()

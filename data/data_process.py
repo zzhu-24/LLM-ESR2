@@ -469,12 +469,19 @@ def main(data_name, data_type='Amazon', user_core=3, item_core=3):
         os.makedirs(handled_path)
 
     data_file = handled_path + 'inter_seq.txt'
+    timestamped_file = handled_path + 'inter_timed.txt'
     item2attributes_file = handled_path + 'item2attributes.json'
     id_file = handled_path + "id_map.json"
 
     with open(data_file, 'w') as out:
         for user, items in user_items.items():
             out.write(user + ' ' + ' '.join(items) + '\n')
+    with open(timestamped_file, 'w') as out:
+        for raw_user, raw_item, timestamp in datas:
+            user = data_maps['user2id'].get(raw_user)
+            item = data_maps['item2id'].get(raw_item)
+            if user in user_items and item is not None:
+                out.write(f'{user}\t{item}\t{timestamp}\n')
     json_str = json.dumps(meta_infos)
     with open(item2attributes_file, 'w') as out:
         out.write(json_str)
@@ -584,7 +591,17 @@ amazon_datas = ['Beauty', 'Sports_and_Outdoors', 'Toys_and_Games']
 
 
 if __name__ == "__main__":
+    import argparse
 
-    # main('yelp', data_type='Yelp', user_core=3, item_core=3)
-    main("fashion", data_type="Amazon")
-    main("beauty", data_type="Amazon", user_core=3, item_core=3)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset")
+    parser.add_argument("--data-type", choices=("Amazon", "New_Amazon", "Yelp"))
+    parser.add_argument("--user-core", type=int, default=3)
+    parser.add_argument("--item-core", type=int, default=3)
+    args = parser.parse_args()
+    if args.dataset:
+        data_type = args.data_type or ("Yelp" if args.dataset == "yelp" else "Amazon")
+        main(args.dataset, data_type=data_type, user_core=args.user_core, item_core=args.item_core)
+    else:
+        main("fashion", data_type="Amazon")
+        main("beauty", data_type="Amazon", user_core=3, item_core=3)

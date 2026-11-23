@@ -6,5 +6,7 @@ saved/
 *.bin
 *.log
 !requirements.txt
+!data/requirements_dual_view.txt
+data/*/handled/*.pt
 slurm_results/
 Intro_problem/

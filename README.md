@@ -2,6 +2,8 @@
 
 This is the implementation of the paper "Large Language Models Enhanced Sequential Recommendation for Long-tail User and Item".
 
+For the new `llmesr_dual_view` model, see the [dual-view experiment README](experiments/README_dual_view.md) for data preparation, training, and ablation commands.
+
 ## Configure the environment
 
 To ease the configuration of the environment, I list versions of my hardware and software equipments:

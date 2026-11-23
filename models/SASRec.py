@@ -39,26 +39,35 @@ class SASRecBackbone(nn.Module):
             self.forward_layers.append(new_fwd_layer)
 
     
-    def forward(self, seqs, log_seqs):
+    def forward(self, seqs, log_seqs, *, causal=False):
 
         #timeline_mask = torch.BoolTensor(log_seqs == 0).to(self.dev)
         timeline_mask = (log_seqs == 0)
-        seqs *= ~timeline_mask.unsqueeze(-1) # broadcast in last dim
+        seqs = seqs * ~timeline_mask.unsqueeze(-1)
 
         tl = seqs.shape[1] # time dim len for enforce causality
-        attention_mask = ~torch.tril(torch.ones((tl, tl), dtype=torch.bool, device=self.dev))
+        attention_options = {}
+        if causal:
+            diagonal = torch.eye(tl, dtype=torch.bool, device=seqs.device)
+            future = torch.ones_like(diagonal).triu(diagonal=1)
+            blocked = future[None] | timeline_mask[:, None, :]
+            # Each padded query retains its self slot so that it never has an empty softmax.
+            blocked = blocked & ~(timeline_mask[:, :, None] & diagonal[None])
+            attention_options = {
+                "attn_mask": blocked.repeat_interleave(self.attention_layers[0].num_heads, dim=0),
+                "need_weights": False,
+            } if self.attention_layers else {}
 
         for i in range(len(self.attention_layers)):
             seqs = torch.transpose(seqs, 0, 1)
             Q = self.attention_layernorms[i](seqs)
-            mha_outputs, _ = self.attention_layers[i](Q, seqs, seqs,)
-                                                    #   attn_mask=attention_mask)
+            mha_outputs, _ = self.attention_layers[i](Q, seqs, seqs, **attention_options)
             seqs = Q + mha_outputs
             seqs = torch.transpose(seqs, 0, 1)
 
             seqs = self.forward_layernorms[i](seqs)
             seqs = self.forward_layers[i](seqs)
-            seqs *=  ~timeline_mask.unsqueeze(-1)
+            seqs = seqs * ~timeline_mask.unsqueeze(-1)
 
         log_feats = self.last_layernorm(seqs) # (U, T, C) -> (U, -1, C)
 

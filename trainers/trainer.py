@@ -18,6 +18,7 @@ class Trainer(object):
         self.writer = writer
         self.device = device
         self.user_num, self.item_num = generator.get_user_item_num()
+        self.generator = generator
         self.start_epoch = 0    # define the start epoch for keepon training
 
         self.logger.info('Loading Model: ' + args.model_name)
@@ -36,7 +37,6 @@ class Trainer(object):
         self.train_loader = generator.make_trainloader()
         self.valid_loader = generator.make_evalloader()
         self.test_loader = generator.make_evalloader(test=True)
-        self.generator = generator
 
         # get item pop and user len
         self.item_pop = generator.get_item_pop()

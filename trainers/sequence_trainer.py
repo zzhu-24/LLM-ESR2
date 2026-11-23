@@ -58,6 +58,8 @@ class SeqTrainer(Trainer):
             self.optimizer.zero_grad()
 
             self.global_step = getattr(self, "global_step", 0) + 1
+            for name, value in getattr(self.model, "loss_metrics", {}).items():
+                self.writer.add_scalar(f"train/{name}", value, self.global_step)
             after_optimizer_step = getattr(self, "_after_optimizer_step", None)
             if after_optimizer_step is not None:
                 after_optimizer_step()
@@ -76,7 +78,9 @@ class SeqTrainer(Trainer):
             self.logger.info("\n----------------------------------------------------------------")
             self.logger.info("********** Running test **********")
             desc = 'Testing'
-            model_state_dict = torch.load(os.path.join(self.args.output_dir, 'pytorch_model.bin'))
+            model_state_dict = torch.load(
+                os.path.join(self.args.output_dir, 'pytorch_model.bin'), map_location=self.device
+            )
             self.model.load_state_dict(model_state_dict['state_dict'])
             self.model.to(self.device)
             test_loader = self.test_loader
@@ -196,7 +200,9 @@ class SeqTrainer(Trainer):
         self.logger.info("\n----------------------------------------------------------------")
         self.logger.info("********** Running Group test **********")
         desc = 'Testing'
-        model_state_dict = torch.load(os.path.join(self.args.output_dir, 'pytorch_model.bin'))
+        model_state_dict = torch.load(
+            os.path.join(self.args.output_dir, 'pytorch_model.bin'), map_location=self.device
+        )
         self.model.load_state_dict(model_state_dict['state_dict'])
         self.model.to(self.device)
         test_loader = self.test_loader

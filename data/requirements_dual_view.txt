@@ -1,0 +1,6 @@
+torch>=2.6
+transformers>=4.51,<5
+numpy>=1.26,<2
+pandas>=2,<3
+tensorboard
+tqdm>=4.65
