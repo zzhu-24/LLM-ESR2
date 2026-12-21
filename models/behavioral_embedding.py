@@ -11,6 +11,8 @@ from torch.utils.checkpoint import checkpoint
 
 
 QWEN_EMBEDDING = "Qwen/Qwen3-Embedding-4B"
+BEHAVIOR_PREFIX = "Find behavioral correlations from the customer's interaction sequence:"
+BEHAVIOR_SUFFIX = "Conclude the customer's interest."
 
 
 def load_embedding_model(name, revision, device):
@@ -39,7 +41,8 @@ def atomic_torch_save(payload, path):
 
 
 class BehavioralEmbedding(nn.Module):
-    def __init__(self, backbone, tokenizer, item_ids, capacity, prompt=""):
+    def __init__(self, backbone, tokenizer, item_ids, capacity,
+                 prompt=BEHAVIOR_PREFIX, suffix=BEHAVIOR_SUFFIX):
         super().__init__()
         if not 0 < len(item_ids) <= capacity:
             raise ValueError(f"Expected up to {capacity} catalog IDs, found {len(item_ids)}")
@@ -54,13 +57,17 @@ class BehavioralEmbedding(nn.Module):
         nn.init.normal_(self.item_table.weight, std=backbone.config.initializer_range)
         self.item_ids = tuple(item_ids)
         self.item_to_class = {item: index for index, item in enumerate(item_ids)}
+        self.prompt = prompt
+        self.suffix_prompt = suffix
         self.prefix = tokenizer.encode(prompt, add_special_tokens=False)
+        self.suffix = tokenizer.encode(suffix, add_special_tokens=False)
         self.eos = tokenizer.eos_token_id
 
     def _hidden(self, sequences, append_eos):
         input_layer = self.backbone.get_input_embeddings()
         device = self.item_table.weight.device
-        text_ids = self.prefix + ([self.eos] if append_eos else [])
+        # Keep EOS last so the user readout sees the complete instruction.
+        text_ids = self.prefix + self.suffix + ([self.eos] if append_eos else [])
         text = input_layer(torch.tensor(text_ids, device=device, dtype=torch.long))
         prefix, suffix = text[:len(self.prefix)], text[len(self.prefix):]
 
@@ -82,6 +89,7 @@ class BehavioralEmbedding(nn.Module):
         if not sequences or logit_chunk_size < 1:
             raise ValueError("NTP needs a transition and a positive logit chunk size")
         hidden, _ = self._hidden([items[:-1] for items in sequences], append_eos)
+        # Only item positions predict the next ID. Causal attention hides the suffix here.
         prefix_len = len(self.prefix)
         next_vectors = torch.cat([
             hidden[row, prefix_len:prefix_len + len(items) - 1]
@@ -107,13 +115,14 @@ class BehavioralEmbedding(nn.Module):
         hidden, lengths = self._hidden(sequences, append_eos=True)
         return F.normalize(hidden[torch.arange(len(lengths), device=hidden.device), lengths - 1].float(), dim=-1)
 
-    def save(self, path, model_name, revision, prompt, interactions_digest):
+    def save(self, path, model_name, revision, interactions_digest):
         atomic_torch_save({
             "weight": self.item_table.weight.detach().cpu(),
             "item_ids": list(self.item_ids),
             "model_name": model_name,
             "revision": revision,
-            "prompt": prompt,
+            "prompt": self.prompt,
+            "suffix_prompt": self.suffix_prompt,
             "interactions_digest": interactions_digest,
         }, path)
 

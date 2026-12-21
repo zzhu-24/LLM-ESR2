@@ -13,8 +13,13 @@ from torch.utils.data import DataLoader
 
 from data.dual_view_data import interaction_digest, load_interactions, make_examples, pad_history, split_interactions
 from models.behavioral_embedding import (
-    QWEN_EMBEDDING, BehavioralEmbedding, SemanticEmbedding, atomic_torch_save, load_embedding_model,
+    BEHAVIOR_PREFIX, BEHAVIOR_SUFFIX, QWEN_EMBEDDING, BehavioralEmbedding, SemanticEmbedding,
+    atomic_torch_save, load_embedding_model,
 )
+
+
+# This is a literal text boundary, not a registered Qwen special token.
+ITEM_SEPARATOR = "[SEP]"
 
 
 def batches(values, size):
@@ -31,10 +36,12 @@ def transition_windows(events, max_len):
 def warmup(args, train, catalog, digest, device):
     backbone, tokenizer, revision = load_embedding_model(args.model, args.revision, device)
     capacity = args.id_capacity if args.id_capacity is not None else max(50000, len(catalog))
-    model = BehavioralEmbedding(backbone, tokenizer, catalog, capacity, args.behavior_prompt)
+    model = BehavioralEmbedding(
+        backbone, tokenizer, catalog, capacity, args.behavior_prompt, args.behavior_suffix
+    )
     model.to(device)
     if args.epochs == 0:
-        model.save(args.checkpoint, args.model, revision, args.behavior_prompt, digest)
+        model.save(args.checkpoint, args.model, revision, digest)
         return
     if args.gradient_checkpointing:
         backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -66,7 +73,7 @@ def warmup(args, train, catalog, digest, device):
             total += loss.detach().item() * count
             transitions += count
         print(f"Epoch {epoch + 1}: item NTP = {total / transitions:.6f}", flush=True)
-        model.save(args.checkpoint, args.model, revision, args.behavior_prompt, digest)
+        model.save(args.checkpoint, args.model, revision, digest)
 
 
 def item_descriptions(args, catalog):
@@ -107,7 +114,8 @@ def topk_rows(scores, candidates, anchors, k):
 
 
 def build_snapshot_features(
-    examples, train, valid, behavior, semantic, descriptions, max_len, batch_size, ks
+    examples, train, valid, behavior, semantic, descriptions, max_len, batch_size, ks,
+    separator=ITEM_SEPARATOR,
 ):
     """Move the candidate index through cutoffs and encode a history only when it changes."""
     width = behavior.item_table.embedding_dim
@@ -150,7 +158,7 @@ def build_snapshot_features(
                 histories = [tuple(timelines[user]) for user in chunk]
                 indices = [users[user] for user in chunk]
                 active_views[0, indices] = behavior.encode(histories).cpu()
-                texts = ["\n\n".join(descriptions[item] for item in history) for history in histories]
+                texts = [separator.join(descriptions[item] for item in history) for history in histories]
                 active_views[1, indices] = semantic.encode(texts).cpu()
                 for user, history in zip(chunk, histories):
                     key = (user, history)
@@ -185,7 +193,9 @@ def export(args, train, valid, test, catalog, digest, device):
         checkpoint["model_name"], checkpoint["revision"], device
     )
     behavior = BehavioralEmbedding(
-        backbone, tokenizer, catalog, checkpoint["weight"].size(0), checkpoint["prompt"]
+        backbone, tokenizer, catalog, checkpoint["weight"].size(0), checkpoint["prompt"],
+        # Older checkpoints have a prefix only.
+        suffix=checkpoint.get("suffix_prompt", ""),
     )
     behavior.item_table.load_state_dict({"weight": checkpoint["weight"]})
     behavior.to(device).requires_grad_(False).eval()
@@ -198,7 +208,8 @@ def export(args, train, valid, test, catalog, digest, device):
     examples = make_examples(train, valid, test, args.max_len, args.aug)
     ks = (args.behavior_k, args.semantic_k)
     features, history_users, history_items = build_snapshot_features(
-        examples, train, valid, behavior, semantic, descriptions, args.max_len, args.batch_size, ks
+        examples, train, valid, behavior, semantic, descriptions, args.max_len, args.batch_size, ks,
+        separator=args.semantic_separator,
     )
     atomic_torch_save({
         "version": 1,
@@ -208,7 +219,9 @@ def export(args, train, valid, test, catalog, digest, device):
         "model_revision": revision,
         "item_fields": list(args.item_fields),
         "semantic_max_tokens": args.semantic_max_tokens,
-        "behavior_prompt": checkpoint["prompt"],
+        "behavior_prompt": behavior.prompt,
+        "behavior_suffix": behavior.suffix_prompt,
+        "semantic_separator": args.semantic_separator,
         "catalog": catalog,
         "max_len": args.max_len,
         "augment": args.aug,
@@ -233,7 +246,8 @@ def parse_args(argv=None):
     parser.add_argument("--revision")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--id-capacity", type=int, help="Defaults to max(50000, catalog size)")
-    parser.add_argument("--behavior-prompt", default="")
+    parser.add_argument("--behavior-prompt", default=BEHAVIOR_PREFIX, help="Warmup prefix saved in the checkpoint")
+    parser.add_argument("--behavior-suffix", default=BEHAVIOR_SUFFIX, help="Warmup suffix saved in the checkpoint")
     parser.add_argument("--ntp-eos", action="store_true")
     parser.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--logit-chunk-size", type=int, default=128)
@@ -244,6 +258,8 @@ def parse_args(argv=None):
     parser.add_argument("--grad-accum-steps", type=int, default=8)
     parser.add_argument("--max-len", type=int, help="Defaults to 100 for warmup and 50 for export")
     parser.add_argument("--semantic-max-tokens", type=int, default=512)
+    parser.add_argument("--semantic-separator", default=ITEM_SEPARATOR,
+                        help="Literal separator between items in a user's text history (export only)")
     parser.add_argument("--item-fields", nargs="+", default=["title", "description", "categories"])
     parser.add_argument("--behavior-k", type=int, default=5)
     parser.add_argument("--semantic-k", type=int, default=5)

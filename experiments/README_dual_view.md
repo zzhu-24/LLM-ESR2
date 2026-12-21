@@ -47,6 +47,23 @@ bash experiments/dual_view.bash "$DATASET" --gpu_id "$GPU" --check_path full_s42
 
 如果之前导出的近邻为 10+10，旧特征会继续使用原有近邻数。可复用原预训练检查点，用 5+5 重新导出至新文件并通过 `--dual_view_artifact` 指定。要同时使用新的预训练参数，请从 warmup 开始。新模型的隐藏维度、前馈层和交叉注意力层数已变更，请用独立的 `--check_path` 训练。复评旧版默认检查点需保留原特征并指定 `--hidden_size 64 --fusion_dim 64 --ffn_size 64 --num_heads 1 --collab_layers 1 --neighbor_max_len 50`。
 
+### 行为提示词与语义分隔符
+
+行为预训练使用以下两段文本。前缀和后缀分别分词，物品 ID 直接查表，每个物品占一个位置。两段文本均不加聊天角色或额外的 BOS。
+
+| 位置 | 参数 | 默认文本 |
+| --- | --- | --- |
+| 物品序列前 | `--behavior-prompt` | `Find behavioral correlations from the customer's interaction sequence:` |
+| 物品序列后 | `--behavior-suffix` | `Conclude the customer's interest.` |
+
+按 Qwen3-Embedding-4B 分词器计算，默认前缀占 10 个位置，后缀占 7 个位置。
+
+- `warmup` 的窗口至多包含 100 次交互。输入前 99 个物品，标签向后移动一位，最长为 10 + 99 + 7 = 116 个位置。启用 `--ntp-eos` 时末尾再加一个 EOS。仅物品位置计算下一物品损失，因果注意力下后缀不影响前面物品的预测。
+- `export` 从检查点读取前后缀，保留最近 50 个物品，在后缀之后追加 EOS，并在该位置读取行为用户向量。最长为 10 + 50 + 7 + 1 = 68 个位置。自定义提示词时按实际分词长度计数。
+- 单个物品的文本字段之间仍用单个换行。语义用户历史按时间顺序用字面文本 `[SEP]` 连接各物品，不扩展模型词表。它在单独分词且不加特殊标记时占 3 个词元，实际拼接时可能与相邻标点合并。`--semantic-max-tokens 512` 分别限制单个物品文本和拼接后的整段用户文本，包含分词器自动追加的末尾标记。超长从左侧截断，保留较新的文本。
+
+**复现实验。** 新提示词需要重新运行 `warmup` 和 `export`，再使用新特征训练下游模型。为保留旧实验，请为新的 `--checkpoint`、`--artifact` 和 `--check_path` 指定独立路径，并让下游 `--dual_view_artifact` 指向新特征。旧检查点缺少后缀时按空后缀读取。只修改物品间分隔符时，从 `export` 开始。复现原有默认模板时，在 `warmup` 参数中加上 `--behavior-prompt "" --behavior-suffix ""`，在 Bash 或 Zsh 的 `export` 参数中加上 `--semantic-separator $'\n\n'`。
+
 ## 3. 在同一份特征上做消融
 
 默认模式 `--cf_edge_weight semantic_ratio` 仅使用预测时刻之前的训练交互，对同一用户的不同物品按交互位置对计数。令 `c_i` 为物品出现次数，`c_ij` 为共现次数，`cos_ij` 为冻结文本向量的余弦相似度。对已有边计算
