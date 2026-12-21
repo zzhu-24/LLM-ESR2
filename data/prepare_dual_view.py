@@ -18,8 +18,8 @@ from models.behavioral_embedding import (
 )
 
 
-# This is a literal text boundary, not a registered Qwen special token.
-ITEM_SEPARATOR = "[SEP]"
+# Separate items with a blank line and fields with a single newline.
+ITEM_SEPARATOR = "\n\n"
 
 
 def batches(values, size):

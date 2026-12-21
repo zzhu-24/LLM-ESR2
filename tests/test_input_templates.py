@@ -98,12 +98,12 @@ class TemplateTest(unittest.TestCase):
             args = prepare.parse_args(["export", "--data-dir", folder])
             args.id_map.write_text(json.dumps({"id2item": {str(i): i for i in self.items}}))
             args.metadata.write_text(json.dumps({i: {"title": str(i), "description": "abc"} for i in self.items}))
-            for legacy, boundary in [(False, "[SEP]"), (True, "\n\n")]:
+            for legacy, boundary in [(False, "\n\n"), (True, "[SEP]")]:
                 if legacy:
                     saved.pop("suffix_prompt")
                     saved["prompt"] = ""
                     torch.save(saved, args.checkpoint)
-                    args.semantic_separator = boundary
+                    args = prepare.parse_args(["export", "--data-dir", folder, "--semantic-separator", boundary])
                 calls.clear()
                 prepare.export(args, train, {1: []}, {1: []}, self.items, "digest", device)
                 artifact = torch.load(Path(args.artifact), weights_only=True)
