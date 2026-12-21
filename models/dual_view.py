@@ -23,11 +23,11 @@ class DualViewSASRec(nn.Module):
         self.cf_gate = nn.Linear(args.fusion_dim, 1)
         self.pos_emb = nn.Embedding(args.max_len + 1, self.hidden_size, padding_idx=0)
         self.emb_dropout = nn.Dropout(args.dropout_rate)
-        self.backbone = SASRecBackbone(device, args)
+        self.backbone = SASRecBackbone(device, args, ffn_size=args.ffn_size)
         self.collab_tokens = None
         if args.dual_view_context != "none" and args.collab_token_num:
             self.collab_tokens = CollaborativeTokenGenerator(
-                self.hidden_size, args.collab_token_num, args.num_heads, args.dropout_rate
+                self.hidden_size, args.collab_token_num, args.num_heads, args.dropout_rate, layers=args.collab_layers
             )
         self.loss_metrics = {}
 
@@ -75,18 +75,21 @@ class DualViewSASRec(nn.Module):
         users = self.get_user_emb(seq, context_seq)
         return (self._items(item_indices) * users[:, None, :]).sum(dim=-1)
 
-    def _consistency_loss(self, users, neighbor_seq):
-        sample_ids, neighbor_ids = neighbor_seq.ne(0).any(dim=-1).nonzero(as_tuple=True)
+    def _consistency_loss(self, users, neighbor_seq, neighbor_views):
+        sample_ids, neighbor_ids = neighbor_views.any(dim=-1).nonzero(as_tuple=True)
         if not sample_ids.numel():
-            return users.new_zeros(()), 0
+            return users.new_zeros(2), 0
         neighbor_context = torch.no_grad() if self.args.detach_neighbors else nullcontext()
         with neighbor_context:
             neighbors = self._encode(neighbor_seq[sample_ids, neighbor_ids])
         per_neighbor = (users[sample_ids] - neighbors).square().mean(dim=-1)
-        totals = users.new_zeros(len(users)).scatter_add(0, sample_ids, per_neighbor)
-        counts = torch.bincount(sample_ids, minlength=len(users))
-        eligible = counts > 0
-        return (totals[eligible] / counts[eligible]).mean(), sample_ids.numel()
+        # A shared neighbor is encoded once but contributes to both view-specific means.
+        membership = neighbor_views[sample_ids, neighbor_ids].to(users.dtype)
+        totals = users.new_zeros(len(users), 2).index_add(0, sample_ids, per_neighbor[:, None] * membership)
+        counts = users.new_zeros(len(users), 2).index_add(0, sample_ids, membership)
+        per_user = totals / counts.clamp_min(1)
+        losses = per_user.sum(0) / counts.gt(0).sum(0).clamp_min(1)
+        return losses, sample_ids.numel()
 
     def _cf_loss(self, behavior, semantic, pairs, weights, negatives):
         pair_mask = weights.gt(0) & negatives.ne(0).any(dim=-1)
@@ -105,9 +108,14 @@ class DualViewSASRec(nn.Module):
         loss_by_pair = torch.logsumexp(logits, dim=1) - positive_logits
         weighted = loss_by_pair * weights[sample_ids, pair_ids]
         totals = weighted.new_zeros(len(behavior)).scatter_add(0, sample_ids, weighted)
-        counts = torch.bincount(sample_ids, minlength=len(behavior))
-        eligible = counts > 0
-        per_user = totals[eligible] / counts[eligible]
+        if self.args.cf_edge_weight == "semantic_ratio":
+            mass = totals.new_zeros(len(behavior)).scatter_add(0, sample_ids, weights[sample_ids, pair_ids])
+            eligible = mass > 0
+            per_user = totals[eligible] / (mass[eligible] + 1e-8)
+        else:
+            counts = torch.bincount(sample_ids, minlength=len(behavior))
+            eligible = counts > 0
+            per_user = totals[eligible] / counts[eligible]
 
         if self.args.disable_cf_gate:
             return per_user.mean(), sample_ids.numel(), None
@@ -128,7 +136,7 @@ class DualViewSASRec(nn.Module):
 
     def forward(
         self, seq, pos, neg, context_seq, neighbor_seq, u_behavior, u_semantic,
-        cf_pairs, cf_weights, cf_neg, **kwargs,
+        cf_pairs, cf_weights, cf_neg, neighbor_views, **kwargs,
     ):
         users = self.get_user_emb(seq, context_seq)
         positive = (users * self._items(pos)).sum(dim=-1)
@@ -136,9 +144,10 @@ class DualViewSASRec(nn.Module):
         rec = F.binary_cross_entropy_with_logits(positive, torch.ones_like(positive))
         rec = rec + F.binary_cross_entropy_with_logits(negative, torch.zeros_like(negative))
 
-        consistency, neighbor_count = users.new_zeros(()), 0
-        if self.args.lambda_consistency:
-            consistency, neighbor_count = self._consistency_loss(users, neighbor_seq)
+        view_losses, neighbor_count = users.new_zeros(2), 0
+        if self.args.lambda_behavior or self.args.lambda_semantic:
+            view_losses, neighbor_count = self._consistency_loss(users, neighbor_seq, neighbor_views)
+        consistency = self.args.lambda_behavior * view_losses[0] + self.args.lambda_semantic * view_losses[1]
         cf, pair_count, gate = users.new_zeros(()), 0, None
         if self.args.lambda_cf:
             cf, pair_count, gate = self._cf_loss(u_behavior, u_semantic, cf_pairs, cf_weights, cf_neg)
@@ -147,6 +156,8 @@ class DualViewSASRec(nn.Module):
             "rec": rec.detach(),
             "cf": cf.detach(),
             "consistency": consistency.detach(),
+            "consistency_behavior": view_losses[0].detach(),
+            "consistency_semantic": view_losses[1].detach(),
             "cf_pairs": pair_count,
             "consistency_neighbors": neighbor_count,
         }
@@ -156,4 +167,4 @@ class DualViewSASRec(nn.Module):
                 gate_mean=gate.mean(), gate_std=gate.std(unbiased=False),
                 gate_min=gate.amin(), gate_max=gate.amax(),
             )
-        return rec + self.args.lambda_cf * cf + self.args.lambda_consistency * consistency
+        return rec + self.args.lambda_cf * cf + consistency

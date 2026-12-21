@@ -14,6 +14,15 @@ class DualViewTrainer(SeqTrainer):
             artifact["item_embeddings"], self.device, self.args, artifact["artifact_id"]
         ).to(self.device)
 
+    def _set_optimizer(self):
+        shared, context = [], []
+        for name, parameter in self.model.named_parameters():
+            (context if name.startswith("collab_tokens.") else shared).append(parameter)
+        groups = [{"params": shared, "lr": self.args.lr}]
+        if context:
+            groups.append({"params": context, "lr": self.args.context_lr})
+        self.optimizer = torch.optim.AdamW(groups, weight_decay=self.args.l2)
+
     @torch.inference_mode()
     def save_user_emb(self):
         output_dir = Path(self.args.output_dir)

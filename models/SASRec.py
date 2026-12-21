@@ -11,7 +11,7 @@ from models.utils import PointWiseFeedForward
 
 class SASRecBackbone(nn.Module):
 
-    def __init__(self, device, args) -> None:
+    def __init__(self, device, args, ffn_size=None) -> None:
         
         super().__init__()
 
@@ -35,7 +35,7 @@ class SASRecBackbone(nn.Module):
             new_fwd_layernorm = torch.nn.LayerNorm(args.hidden_size, eps=1e-8)
             self.forward_layernorms.append(new_fwd_layernorm)
 
-            new_fwd_layer = PointWiseFeedForward(args.hidden_size, args.dropout_rate)
+            new_fwd_layer = PointWiseFeedForward(args.hidden_size, args.dropout_rate, ffn_size)
             self.forward_layers.append(new_fwd_layer)
 
     

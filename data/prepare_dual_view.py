@@ -30,7 +30,8 @@ def transition_windows(events, max_len):
 
 def warmup(args, train, catalog, digest, device):
     backbone, tokenizer, revision = load_embedding_model(args.model, args.revision, device)
-    model = BehavioralEmbedding(backbone, tokenizer, catalog, args.id_capacity, args.behavior_prompt)
+    capacity = args.id_capacity if args.id_capacity is not None else max(50000, len(catalog))
+    model = BehavioralEmbedding(backbone, tokenizer, catalog, capacity, args.behavior_prompt)
     model.to(device)
     if args.epochs == 0:
         model.save(args.checkpoint, args.model, revision, args.behavior_prompt, digest)
@@ -45,16 +46,23 @@ def warmup(args, train, catalog, digest, device):
     if not windows:
         raise ValueError("The training split has no Item-to-Item transitions")
     loader = DataLoader(windows, batch_size=args.batch_size, shuffle=True, collate_fn=list)
-    optimizer = torch.optim.AdamW(model.item_table.parameters(), lr=args.lr)
+    optimizer = torch.optim.AdamW(model.item_table.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     for epoch in range(args.epochs):
         total = 0.0
         transitions = 0
-        for sequences in loader:
-            optimizer.zero_grad(set_to_none=True)
-            loss = model.ntp_loss(sequences, args.logit_chunk_size, args.ntp_eos)
-            loss.backward()
-            optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        pending = 0
+        for step, sequences in enumerate(loader, 1):
             count = sum(len(items) - 1 for items in sequences)
+            loss = model.ntp_loss(sequences, args.logit_chunk_size, args.ntp_eos)
+            (loss * count).backward()
+            pending += count
+            if step % args.grad_accum_steps == 0 or step == len(loader):
+                # Match a single full-batch token mean, including the final incomplete group.
+                model.item_table.weight.grad.div_(pending)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                pending = 0
             total += loss.detach().item() * count
             transitions += count
         print(f"Epoch {epoch + 1}: item NTP = {total / transitions:.6f}", flush=True)
@@ -212,7 +220,7 @@ def export(args, train, valid, test, catalog, digest, device):
     }, args.artifact)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("warmup", "export"))
     parser.add_argument("--data-dir", required=True, type=Path)
@@ -224,33 +232,46 @@ def main():
     parser.add_argument("--model", default=QWEN_EMBEDDING)
     parser.add_argument("--revision")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--id-capacity", type=int, default=50000)
+    parser.add_argument("--id-capacity", type=int, help="Defaults to max(50000, catalog size)")
     parser.add_argument("--behavior-prompt", default="")
     parser.add_argument("--ntp-eos", action="store_true")
     parser.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--logit-chunk-size", type=int, default=128)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--epochs", type=int, default=3, help="0 exports the initial ID table for ablations")
-    parser.add_argument("--lr", type=float, default=2e-4)
-    parser.add_argument("--max-len", type=int, default=50)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--grad-accum-steps", type=int, default=8)
+    parser.add_argument("--max-len", type=int, help="Defaults to 100 for warmup and 50 for export")
     parser.add_argument("--semantic-max-tokens", type=int, default=512)
     parser.add_argument("--item-fields", nargs="+", default=["title", "description", "categories"])
-    parser.add_argument("--behavior-k", type=int, default=10)
-    parser.add_argument("--semantic-k", type=int, default=10)
+    parser.add_argument("--behavior-k", type=int, default=5)
+    parser.add_argument("--semantic-k", type=int, default=5)
     parser.add_argument("--aug", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
-    if args.max_len < 2 or min(args.batch_size, args.semantic_max_tokens, args.id_capacity) < 1 or args.epochs < 0:
+    args = parser.parse_args(argv)
+    if args.max_len is None:
+        args.max_len = 100 if args.command == "warmup" else 50
+    if args.grad_accum_steps < 1 or args.weight_decay < 0:
+        parser.error("Gradient accumulation must be positive and weight decay must be nonnegative")
+    if args.id_capacity is not None and args.id_capacity < 1:
+        parser.error("ID capacity must be positive")
+    if args.max_len < 2 or min(args.batch_size, args.semantic_max_tokens) < 1 or args.epochs < 0:
         parser.error("max-len must be at least two; batch, token limit and ID capacity must be positive; epochs cannot be negative")
     if min(args.behavior_k, args.semantic_k) < 0 or args.lr <= 0 or args.logit_chunk_size < 1:
         parser.error("Top-K counts cannot be negative; learning rate and logit chunk size must be positive")
-    torch.manual_seed(args.seed)
     args.interactions = args.interactions or args.data_dir / "inter_timed.txt"
     args.checkpoint = args.checkpoint or args.data_dir / "dual_view_warmup.pt"
     args.artifact = args.artifact or args.data_dir / "dual_view_features.pt"
     args.id_map = args.id_map or args.data_dir / "id_map.json"
     args.metadata = args.metadata or args.data_dir / "item2attributes.json"
 
+    return args
+
+
+def main():
+    args = parse_args()
+    torch.manual_seed(args.seed)
     interactions = load_interactions(args.interactions)
     catalog = sorted({item for events in interactions.values() for _, item in events})
     train, valid, test = split_interactions(interactions)

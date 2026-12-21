@@ -97,13 +97,19 @@ class IntentGate(nn.Module):
 class CollaborativeTokenGenerator(nn.Module):
     """Compress semantic-neighbor histories into fixed-length dynamic tokens."""
 
-    def __init__(self, hidden_size, token_num, num_heads, dropout_rate):
+    def __init__(self, hidden_size, token_num, num_heads, dropout_rate, layers=1):
         super().__init__()
         self.token_num = token_num
         self.query_tokens = nn.Parameter(torch.empty(token_num, hidden_size))
         self.query_attention = nn.MultiheadAttention(
             hidden_size, num_heads, dropout=dropout_rate, batch_first=True)
         self.layer_norm = nn.LayerNorm(hidden_size, eps=1e-8)
+        self.extra_layers = nn.ModuleList([
+            nn.ModuleDict({
+                "attention": nn.MultiheadAttention(hidden_size, num_heads, dropout=dropout_rate, batch_first=True),
+                "norm": nn.LayerNorm(hidden_size, eps=1e-8),
+            }) for _ in range(layers - 1)
+        ])
         nn.init.xavier_normal_(self.query_tokens)
 
     def forward(self, neighbor_embeddings, neighbor_mask):
@@ -124,6 +130,12 @@ class CollaborativeTokenGenerator(nn.Module):
             need_weights=False,
         )
         collaborative_tokens = self.layer_norm(queries + attended)
+        for layer in self.extra_layers:
+            attended, _ = layer["attention"](
+                collaborative_tokens, neighbor_embeddings, neighbor_embeddings,
+                key_padding_mask=~safe_mask, need_weights=False,
+            )
+            collaborative_tokens = layer["norm"](collaborative_tokens + attended)
         return collaborative_tokens * has_neighbor[:, None, None].to(
             collaborative_tokens.dtype)
 

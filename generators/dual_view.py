@@ -49,21 +49,27 @@ class DualViewDataset(Dataset):
             self.neg_count = 0
         self.var_name = ["seq", "pos", "neg", "user_id", "cutoff", "context_seq"]
         if self.training:
-            self.var_name += ["neighbor_seq", "u_behavior", "u_semantic", "cf_pairs", "cf_weights", "cf_neg"]
+            self.var_name += ["neighbor_seq", "neighbor_views", "u_behavior", "u_semantic",
+                              "cf_pairs", "cf_weights", "cf_neg"]
 
     def __len__(self):
         return len(self.examples)
 
     def _history_batch(self, rows):
-        # Keep the rankings in the artifact and encode an overlapping neighbor only once.
-        unique = {}
-        for row in rows.tolist():
-            if row:
-                unique.setdefault(int(self.history_users[row]), row)
+        # Keep retrieval order and both memberships when the same user occurs in both views.
+        slots = {}
         padded_rows = torch.zeros_like(rows)
-        if unique:
-            padded_rows[:len(unique)] = torch.tensor(list(unique.values()))
-        return self.history_items[padded_rows].long()
+        views = torch.zeros(len(rows), 2, dtype=torch.bool)
+        for rank, row in enumerate(rows.tolist()):
+            if not row:
+                continue
+            user = int(self.history_users[row])
+            if user not in slots:
+                slots[user] = len(slots)
+                padded_rows[slots[user]] = row
+            views[slots[user], int(rank >= self.behavior_k)] = True
+        histories = self.history_items[padded_rows, -self.args.neighbor_max_len:].long()
+        return histories, views
 
     def _cf_inputs(self, sample):
         args = self.args
@@ -72,7 +78,7 @@ class DualViewDataset(Dataset):
         negatives = np.zeros((args.cf_max_pairs, args.cf_negatives), dtype=np.int64)
         if self.graph is None:
             return pairs, weights, negatives
-        for index, (item, neighbor, count) in enumerate(self.graph.pairs(
+        for index, (item, neighbor, weight) in enumerate(self.graph.pairs(
             sample.history, sample.cutoff, args.cf_positives_per_item, args.cf_max_pairs
         )):
             sampled = sample_items(
@@ -81,7 +87,11 @@ class DualViewDataset(Dataset):
             )
             if sampled:
                 pairs[index] = (item, neighbor)
-                weights[index] = {"log_count": log1p(count), "count": count, "uniform": 1}[args.cf_edge_weight]
+                if args.cf_edge_weight == "log_count":
+                    weight = log1p(weight)
+                elif args.cf_edge_weight == "uniform":
+                    weight = 1.0
+                weights[index] = weight
                 negatives[index, :len(sampled)] = sampled
         return pairs, weights, negatives
 
@@ -103,13 +113,15 @@ class DualViewDataset(Dataset):
 
         history_row = self.features["history_row"][index]
         neighbors = self.features["neighbor_rows"][index]
-        context_rows = {
-            "both": neighbors,
-            "behavior": neighbors[:self.behavior_k],
-            "semantic": neighbors[self.behavior_k:],
-            "none": neighbors[:0],
-        }[self.args.dual_view_context]
-        context = self._history_batch(context_rows)
+        histories, membership = self._history_batch(neighbors)
+        source = self.args.dual_view_context
+        if source == "none":
+            context = histories[:0]
+        elif source == "both":
+            context = histories
+        else:
+            keep = membership[:, int(source == "semantic")]
+            context = histories.masked_fill(~keep[:, None], 0)
         values = (
             self.history_items[history_row].long(),
             sample.target,
@@ -120,8 +132,7 @@ class DualViewDataset(Dataset):
         )
         if self.training:
             views = self.features["views"][index].float()
-            consistency_histories = self._history_batch(neighbors)
-            values += (consistency_histories, views[0], views[1], *self._cf_inputs(sample))
+            values += (histories, membership, views[0], views[1], *self._cf_inputs(sample))
         return values
 
 
@@ -154,7 +165,10 @@ class DualViewGenerator(Generator):
         self.user_num = max(interactions)
         self.item_num = max(artifact["catalog"])
         training = not (args.do_test or args.do_group or args.do_emb)
-        self.graph = ItemCooccurrence(train) if training and args.lambda_cf else None
+        self.graph = None
+        if training and args.lambda_cf:
+            semantic = artifact["item_embeddings"].numpy() if args.cf_edge_weight == "semantic_ratio" else None
+            self.graph = ItemCooccurrence(train, semantic, args.cf_rho)
         if training and (not self.examples["train"] or not self.examples["valid"]):
             raise ValueError("Training needs timestamped histories and separate validation targets")
         if not self.examples["test"]:

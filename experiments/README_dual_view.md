@@ -26,32 +26,43 @@ GPU=0
 ## 2. 生成特征并运行完整模型
 
 ```bash
-# 1. 冻结 Qwen，只训练 Item ID 表
+# 1. Freeze Qwen and train the Item ID table.
 python -m data.prepare_dual_view warmup --data-dir "$DATA_DIR" \
   --device "cuda:$GPU" --batch-size 4 --epochs 3 --seed 42
 
-# 2. 导出语义物品表、两路用户向量和近邻
+# 2. Export semantic items, user views and neighbors.
 python -m data.prepare_dual_view export --data-dir "$DATA_DIR" \
-  --device "cuda:$GPU" --max-len 50 --behavior-k 10 --semantic-k 10
+  --device "cuda:$GPU" --max-len 50 --behavior-k 5 --semantic-k 5
 
-# 3. 训练下游模型，保存最佳检查点并评估测试集
+# 3. Train, save and evaluate the best checkpoint.
 bash experiments/dual_view.bash "$DATASET" --gpu_id "$GPU" \
-  --train_batch_size 64 --seed 42 --log --check_path full_s42
+  --train_batch_size 256 --seed 42 --log --check_path full_s42
 
-# 复评或导出最终用户向量
+# Evaluate or export user embeddings.
 bash experiments/dual_view.bash "$DATASET" --gpu_id "$GPU" --check_path full_s42 --do_test
 bash experiments/dual_view.bash "$DATASET" --gpu_id "$GPU" --check_path full_s42 --do_emb
 ```
 
 默认产物是 `$DATA_DIR/dual_view_warmup.pt` 和 `$DATA_DIR/dual_view_features.pt`。检查点在 `saved/<dataset>/llmesr_dual_view/<check_path>/pytorch_model.bin`，`--do_emb` 在同目录写出 `dual_view_user_embeddings.pt`，包含用户 ID、预测时点和向量。评估、续训和向量导出需要同一份特征文件和匹配的模型尺寸、上下文参数。使用自定义导出路径时，下游通过 `--dual_view_artifact PATH` 指定文件。续训可以用 `--keepon --keepon_path full_s42 --check_path continued_s42`。
 
+如果之前导出的近邻为 10+10，旧特征会继续使用原有近邻数。可复用原预训练检查点，用 5+5 重新导出至新文件并通过 `--dual_view_artifact` 指定。要同时使用新的预训练参数，请从 warmup 开始。新模型的隐藏维度、前馈层和交叉注意力层数已变更，请用独立的 `--check_path` 训练。复评旧版默认检查点需保留原特征并指定 `--hidden_size 64 --fusion_dim 64 --ffn_size 64 --num_heads 1 --collab_layers 1 --neighbor_max_len 50`。
+
 ## 3. 在同一份特征上做消融
+
+默认模式 `--cf_edge_weight semantic_ratio` 仅使用预测时刻之前的训练交互，对同一用户的不同物品按交互位置对计数。令 `c_i` 为物品出现次数，`c_ij` 为共现次数，`cos_ij` 为冻结文本向量的余弦相似度。对已有边计算
+
+```text
+A_col[i,j] = c_ij / ((c_i + eps) * (c_j + eps)) ** rho
+A_beh      = RowNorm(A_col / (max(0, cos_ij) + eps))
+```
+
+其中 `rho=0.5`、`eps=1e-8`。全图最大值作为公共缩放因子在行归一化时抵消。每行先归一化再筛选正对，重复的无向边保留较大的方向权重。每个用户的 InfoNCE 按有效正对的边权之和归一化，然后按用户门控加权。旧版三种边权选项沿用原来的按用户计数、正对筛选和损失聚合方式。
 
 以下各行都在前缀命令后追加参数，例如运行仅 BCE 的对照。
 
 ```bash
 bash experiments/dual_view.bash "$DATASET" --gpu_id "$GPU" \
-  --train_batch_size 64 --seed 42 --log --check_path bce_only_s42 \
+  --train_batch_size 256 --seed 42 --log --check_path bce_only_s42 \
   --lambda_cf 0 --lambda_consistency 0 --dual_view_context none
 ```
 
@@ -60,17 +71,18 @@ bash experiments/dual_view.bash "$DATASET" --gpu_id "$GPU" \
 | 仅 BCE | `--lambda_cf 0 --lambda_consistency 0 --dual_view_context none` | 同一语义 Item Adapter 和因果 SASRec 的内部对照 |
 | BCE + I2I | `--lambda_consistency 0 --dual_view_context none --disable_cf_gate` | 与仅 BCE 比较图监督 |
 | BCE + I2I + 门控 | `--lambda_consistency 0 --dual_view_context none` | 与上一行比较用户门控 |
-| I2I 等权边 | `--cf_edge_weight uniform` | 保留按共现强度选正对，消融边权对 loss 的影响 |
-| I2I 原始计数 | `--cf_edge_weight count` | 与默认 `log_count` 比较边权尺度 |
+| I2I 等权边 | `--cf_edge_weight uniform` | 旧版共现采样，正对等权 |
+| I2I 原始计数 | `--cf_edge_weight count` | 按旧版共现计数加权 |
+| I2I 对数计数 | `--cf_edge_weight log_count` | 复用原对数共现边权 |
 | 门控只读行为或语义 | `--cf_gate_view behavior` 或 `--cf_gate_view semantic` | 固定近邻和物品表示，只消融 Fusion 输入 |
 | 仅协同前缀 | `--lambda_cf 0 --lambda_consistency 0` | 与仅 BCE 比较近邻历史的前缀作用 |
 | 仅一致性 | `--lambda_cf 0 --dual_view_context none` | 与仅 BCE 比较近邻 MSE |
 | 前缀只用一路 | `--dual_view_context behavior` 或 `--dual_view_context semantic` | 固定一致性近邻，切换前缀使用的视图 |
 | 完整模型去掉单个组件 | `--lambda_cf 0`、`--disable_cf_gate`、`--dual_view_context none` 或 `--lambda_consistency 0` | 每次只改一个参数，测量该组件在完整模型中的贡献 |
-| 近邻侧停止梯度 | `--detach_neighbors` | 对比两侧回传与仅目标用户侧回传 |
+| 近邻侧恢复梯度 | `--no-detach_neighbors` | 默认仅目标用户侧回传，关闭后两侧均回传 |
 | 协同 token 数量 | `--collab_token_num 1`、`2` 或 `4` | 固定检索结果，改变压缩后的上下文长度 |
 
-`--dual_view_context` 只控制 SASRec 前缀来源。一致性仍使用特征文件内两路近邻去重后的并集。`--cf_gate_view` 只控制用户门控输入。三类实验可分别切换近邻本身、前缀来源和门控视图。
+前缀对两路近邻取并集并去重。一致性约束分别计算两个视角的 MSE，重叠近邻编码一次并分别计入两个视角。切换 `--dual_view_context none` 时，共享模块的默认学习率会切换为 1e-3。若只消融前缀，请显式固定 `--lr`。`--cf_gate_view` 只控制用户门控输入。三类实验可分别切换近邻本身、前缀来源和门控视图。
 
 ## 4. 重导出特征的实验
 
@@ -82,7 +94,7 @@ python -m data.prepare_dual_view export --data-dir "$DATA_DIR" \
   --artifact "$DATA_DIR/dual_view_behavior_only.pt"
 
 bash experiments/dual_view.bash "$DATASET" --gpu_id "$GPU" \
-  --train_batch_size 64 --seed 42 --log --check_path behavior_only_s42 \
+  --train_batch_size 256 --seed 42 --log --check_path behavior_only_s42 \
   --dual_view_artifact "$DATA_DIR/dual_view_behavior_only.pt"
 ```
 
@@ -104,14 +116,17 @@ python -m data.prepare_dual_view export --data-dir "$DATA_DIR" \
 
 | 位置 | 参数和默认值 | 配置方法 |
 | --- | --- | --- |
-| NTP | `--model Qwen/Qwen3-Embedding-4B`、`--revision`、`--id-capacity 50000` | 对比实验固定模型版本，容量需覆盖映射后的实际目录。NTP 对实际物品类别计算损失。 |
-| NTP 资源 | `--batch-size 4`、`--logit-chunk-size 128`、`--gradient-checkpointing` 默认开启 | 显存受限时先降低 batch 或 logit chunk，chunk 不改变 full-catalog 交叉熵。 |
-| 特征导出 | `--max-len 50`、`--aug` 默认关闭，`--semantic-max-tokens 512` | 下游使用对应的 `--max_len` 和 `--aug`。预训练和导出的 `--max-len` 是各自阶段的输入长度。 |
-| SASRec | `--hidden_size 64`、`--num_heads 1`、`--trm_num 2`、`--collab_token_num 2` | `hidden_size` 需能被 `num_heads` 整除。基础前缀配置可用 `--dual_view_context both`。 |
-| 损失权重 | `--lambda_cf 0.1`、`--lambda_consistency 0.1` | 设为 0 可关闭对应损失，推荐 BCE 始终启用。 |
-| I2I 采样 | `--cf_max_pairs 32`、`--cf_positives_per_item 4`、`--cf_negatives 16`、`--cf_temperature 0.2` | 先固定正负采样，再比较边权或门控。无有效物品对的样本跳过 CF。 |
-| 门控 | `--fusion_dim 64`、`--cf_gate_reduction normalized` | 默认除以门控权重和。用 `mean` 测试绝对衰减，可配 `--cf_gate_target 0.5`、`--cf_gate_penalty 1.0`。 |
-| 评估 | `--train_neg 1`、`--test_neg 100`、`--eval_seed 42` | 保持评估种子和负样本数一致。同一用户和预测时点在消融实验中会得到相同的评估候选。小目录可统一降低 `--test_neg`。 |
+| 行为预训练 | `--model Qwen/Qwen3-Embedding-4B`、`--max-len 100` | `--id-capacity` 默认取 50000 和实际目录大小的较大者。 |
+| 预训练 AdamW | `--lr 1e-4`、`--weight-decay 0.01`、`--batch-size 4`、`--grad-accum-steps 8` | 等效批量 32，按实际转移数归一化，最后不足 8 批也更新。 |
+| 特征导出 | `--max-len 50`、`--behavior-k 5`、`--semantic-k 5`、`--semantic-max-tokens 512` | 导出和下游训练的最大长度和 `--aug` 要匹配。 |
+| SASRec | `--hidden_size 128`、`--num_heads 4`、`--trm_num 2`、`--ffn_size 512`、`--dropout_rate 0.2` | 主序列最大长度 50，前缀单独计数。 |
+| 协同上下文 | `--neighbor_max_len 20`、`--collab_layers 2`、`--collab_token_num 2` | 近邻保留最近 20 条交互，交叉注意力与主干均为 4 头。 |
+| 下游 AdamW | `--train_batch_size 256`、`--l2 1e-4`、`--context_lr 1e-3` | 共享参数的 `--lr` 默认有前缀时为 2e-4，无前缀时为 1e-3。 |
+| 损失权重 | `--lambda_cf 0.1`、`--lambda_consistency 0.01` | 两路各 0.01，可分别用 `--lambda_behavior` 和 `--lambda_semantic` 覆盖。 |
+| I2I | `--cf_rho 0.5`、`--cf_max_pairs 16`、`--cf_negatives 64`、`--cf_temperature 0.1` | 默认按调整后的边权选择最多 16 对，负样本从物品目录采样，排除自身和已知共现物品。 |
+| 门控 | `--fusion_dim 256`、`--cf_gate_reduction normalized` | 默认按有效用户门控权重之和归一化。 |
+| 推荐采样 | `--train_neg 5`、`--test_neg 100`、`--eval_seed 42` | 评估候选按用户及预测时点固定。 |
+| 分组阈值 | Beauty-2014 7/6、Fashion 3/2、Games 12/13、Musical 8/9 | 依次为 `--ts_user`、`--ts_item`，其余数据集沿用 10/20。 |
 
 ## 6. 对比和记录
 

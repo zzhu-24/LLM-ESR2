@@ -304,25 +304,56 @@ dual_view.add_argument("--dual_view_data_dir", help="handled directory for the d
 dual_view.add_argument("--dual_view_interactions", help="timestamped interactions file")
 dual_view.add_argument("--dual_view_artifact", help="frozen dual-view feature and semantic Item table file")
 dual_view.add_argument("--eval_seed", type=int, default=42, help="fixed dual-view evaluation candidate seed")
-dual_view.add_argument("--fusion_dim", type=int, default=64)
+dual_view.add_argument("--fusion_dim", type=int, default=256)
+dual_view.add_argument("--ffn_size", type=int, default=512)
+dual_view.add_argument("--neighbor_max_len", type=int, default=20)
+dual_view.add_argument("--collab_layers", type=int, default=2)
+dual_view.add_argument("--context_lr", type=float, default=1e-3)
 dual_view.add_argument("--dual_view_context", choices=("both", "behavior", "semantic", "none"), default="both")
-dual_view.add_argument("--detach_neighbors", action="store_true")
+dual_view.add_argument("--detach_neighbors", action=argparse.BooleanOptionalAction, default=True,
+                       help="Stop gradients only on the neighbor side of the consistency losses")
 dual_view.add_argument("--lambda_cf", type=float, default=0.1)
-dual_view.add_argument("--lambda_consistency", type=float, default=0.1)
-dual_view.add_argument("--cf_max_pairs", type=int, default=32)
-dual_view.add_argument("--cf_positives_per_item", type=int, default=4)
-dual_view.add_argument("--cf_negatives", type=int, default=16)
-dual_view.add_argument("--cf_temperature", type=float, default=0.2)
-dual_view.add_argument("--cf_edge_weight", choices=("log_count", "count", "uniform"), default="log_count")
+dual_view.add_argument("--lambda_consistency", type=float, default=0.01,
+                       help="Default coefficient for each view; set to zero to disable both")
+dual_view.add_argument("--lambda_behavior", type=float, help="Override behavioral consistency weight")
+dual_view.add_argument("--lambda_semantic", type=float, help="Override semantic consistency weight")
+dual_view.add_argument("--cf_max_pairs", type=int, default=16)
+dual_view.add_argument("--cf_positives_per_item", type=int, help="Optional per-anchor cap before the user cap")
+dual_view.add_argument("--cf_negatives", type=int, default=64)
+dual_view.add_argument("--cf_temperature", type=float, default=0.1)
+dual_view.add_argument("--cf_rho", type=float, default=0.5, help="Popularity correction exponent")
+dual_view.add_argument("--cf_edge_weight", choices=("semantic_ratio", "log_count", "count", "uniform"),
+                       default="semantic_ratio")
 dual_view.add_argument("--disable_cf_gate", action="store_true")
 dual_view.add_argument("--cf_gate_view", choices=("both", "behavior", "semantic"), default="both")
 dual_view.add_argument("--cf_gate_reduction", choices=("normalized", "mean"), default="normalized")
 dual_view.add_argument("--cf_gate_target", type=float, default=0.5)
 dual_view.add_argument("--cf_gate_penalty", type=float, default=1.0)
 
-args = parser.parse_args()
-torch.autograd.set_detect_anomaly(args.model_name != "llmesr_dual_view")
-if args.model_name == "llmesr_dual_view":
+
+def parse_args(argv=None):
+    # Resolve conditional defaults, then let explicit CLI arguments take precedence.
+    options = parser.parse_args(argv)
+    if options.model_name != "llmesr_dual_view":
+        return options
+    user_threshold, item_threshold = {
+        "beauty2014": (7, 6), "fashion": (3, 2), "games": (12, 13), "musical": (8, 9),
+    }.get(options.dataset, (10, 20))
+    context = options.dual_view_context != "none" and options.collab_token_num > 0
+    defaults = argparse.Namespace(
+        hidden_size=128, num_heads=4, dropout_rate=0.2, max_len=50, train_neg=5,
+        train_batch_size=256, lr=2e-4 if context else 1e-3, l2=1e-4,
+        ts_user=user_threshold, ts_item=item_threshold,
+        cf_positives_per_item=options.cf_max_pairs if options.cf_edge_weight == "semantic_ratio" else 4,
+        lambda_behavior=options.lambda_consistency, lambda_semantic=options.lambda_consistency,
+    )
+    args = parser.parse_args(argv, namespace=defaults)
+    if min(args.ffn_size, args.neighbor_max_len, args.collab_layers) < 1:
+        parser.error("FFN size, neighbor length and cross-attention depth must be positive")
+    if not (args.cf_rho >= 0 and args.lambda_behavior >= 0 and args.lambda_semantic >= 0):
+        parser.error("Popularity exponent and view-specific loss weights must be nonnegative")
+    if not (args.lr > 0 and args.context_lr > 0 and args.l2 >= 0):
+        parser.error("Learning rates must be positive and weight decay must be nonnegative")
     if min(args.max_len, args.hidden_size, args.num_heads, args.fusion_dim, args.train_neg, args.test_neg) < 1:
         parser.error("Dual-view dimensions and recommendation negative counts must be positive")
     if args.hidden_size % args.num_heads or args.trm_num < 1 or args.collab_token_num < 0:
@@ -333,17 +364,20 @@ if args.model_name == "llmesr_dual_view":
         parser.error("Dual-view loss coefficients must be nonnegative")
     if not 0 < args.cf_gate_target < 1:
         parser.error("The mean CF gate target must be between zero and one")
-if args.use_cross_att:
-    args.use_adapter = True
-set_seed(args.seed) # fix the random seed
-args.output_dir = os.path.join(args.output_dir, args.dataset)
-args.pretrain_dir = os.path.join(args.output_dir, args.pretrain_dir)
-args.output_dir = os.path.join(args.output_dir, args.model_name)
-args.keepon_path = os.path.join(args.output_dir, args.keepon_path)
-args.output_dir = os.path.join(args.output_dir, args.check_path)    # if check_path is none, then without check_path
+    return args
 
 
-def main():
+def main(argv=None):
+    args = parse_args(argv)
+    torch.autograd.set_detect_anomaly(args.model_name != "llmesr_dual_view")
+    if args.use_cross_att:
+        args.use_adapter = True
+    set_seed(args.seed)
+    args.output_dir = os.path.join(args.output_dir, args.dataset)
+    args.pretrain_dir = os.path.join(args.output_dir, args.pretrain_dir)
+    args.output_dir = os.path.join(args.output_dir, args.model_name)
+    args.keepon_path = os.path.join(args.output_dir, args.keepon_path)
+    args.output_dir = os.path.join(args.output_dir, args.check_path)
 
     log_manager = Logger(args)  # initialize the log manager
     logger, writer = log_manager.get_logger()    # get the logger

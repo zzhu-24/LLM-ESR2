@@ -79,21 +79,38 @@ def pad_history(items, max_len):
 
 
 class ItemCooccurrence:
-    """An edge gains one count when a training user has seen both endpoints."""
+    """Sparse, time-aware co-occurrences with optional semantic reweighting."""
 
-    def __init__(self, train):
+    EPS = 1e-8
+
+    def __init__(self, train, semantic_embeddings=None, rho=0.5):
         self.edges = defaultdict(dict)
+        self.frequencies = defaultdict(list)
+        self.rho = rho
+        self.semantic_embeddings = semantic_embeddings
+        self.semantic_factors = {}
         for events in train.values():
-            first_seen = {}
-            for timestamp, item in events:
-                first_seen.setdefault(item, timestamp)
-            for (left, left_time), (right, right_time) in combinations(first_seen.items(), 2):
+            if semantic_embeddings is None:
+                # Preserve the original one-vote-per-user count for legacy ablations.
+                first_seen = {}
+                for timestamp, item in events:
+                    first_seen.setdefault(item, timestamp)
+                positions = first_seen.items()
+            else:
+                positions = [(item, timestamp) for timestamp, item in events]
+                for item, timestamp in positions:
+                    self.frequencies[item].append(timestamp)
+            for (left, left_time), (right, right_time) in combinations(positions, 2):
+                if left == right:
+                    continue
                 times = self.edges[left].get(right)
                 if times is None:
                     times = []
                     self.edges[left][right] = times
                     self.edges[right][left] = times
                 times.append(max(left_time, right_time))
+        for timestamps in self.frequencies.values():
+            timestamps.sort()
         for item, neighbors in self.edges.items():
             for neighbor, times in neighbors.items():
                 if item < neighbor:
@@ -102,7 +119,51 @@ class ItemCooccurrence:
     def count(self, item, neighbor, cutoff):
         return bisect_left(self.edges.get(item, {}).get(neighbor, ()), cutoff)
 
+    def _inverse_similarity(self, item):
+        """Cache only static factors on existing edges, never a dense catalog matrix."""
+        if item not in self.semantic_factors:
+            ids = np.fromiter(self.edges[item], dtype=np.int64)
+            anchor = np.asarray(self.semantic_embeddings[item], dtype=np.float32)
+            anchor = anchor / max(np.linalg.norm(anchor), self.EPS)
+            factors = np.empty(len(ids), dtype=np.float32)
+            for start in range(0, len(ids), 512):
+                chunk = ids[start:start + 512]
+                vectors = np.asarray(self.semantic_embeddings[chunk], dtype=np.float32)
+                norms = np.linalg.norm(vectors, axis=1)
+                cosine = np.einsum("ij,j->i", vectors, anchor) / np.maximum(norms, self.EPS)
+                factors[start:start + len(chunk)] = 1.0 / (np.maximum(cosine, 0.0) + self.EPS)
+            self.semantic_factors[item] = factors
+        return self.semantic_factors[item]
+
+    def _semantic_row(self, item, cutoff):
+        """RowNorm(A_col / (relu(cosine) + eps)) before any sampling."""
+        neighbors = self.edges.get(item)
+        if not neighbors:
+            return []
+        factors = self._inverse_similarity(item)
+        anchor_frequency = bisect_left(self.frequencies[item], cutoff)
+        row = []
+        for (neighbor, times), factor in zip(neighbors.items(), factors):
+            count = bisect_left(times, cutoff)
+            if count:
+                frequency = bisect_left(self.frequencies[neighbor], cutoff)
+                correction = ((anchor_frequency + self.EPS) * (frequency + self.EPS)) ** self.rho
+                row.append((neighbor, count * float(factor) / correction))
+        # The global maximum is a common scalar and cancels under row normalization.
+        total = sum(weight for _, weight in row)
+        return [(neighbor, weight / total) for neighbor, weight in row]
+
     def pairs(self, history, cutoff, neighbors_per_item, max_pairs):
+        if self.semantic_embeddings is not None:
+            candidates = {}
+            for item in dict.fromkeys(reversed(history)):
+                row = self._semantic_row(item, cutoff)
+                for neighbor, weight in nlargest(neighbors_per_item, row, key=lambda x: (x[1], -x[0])):
+                    edge = (min(item, neighbor), max(item, neighbor))
+                    if edge not in candidates or weight > candidates[edge][2]:
+                        candidates[edge] = (item, neighbor, weight)
+            return nlargest(max_pairs, candidates.values(), key=lambda pair: pair[2])
+
         result = []
         seen = set()
         for item in dict.fromkeys(reversed(history)):
