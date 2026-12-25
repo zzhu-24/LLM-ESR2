@@ -12,7 +12,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from data import prepare_dual_view as prepare
-from models.behavioral_embedding import BehavioralEmbedding
+from models.behavioral_embedding import BehavioralEmbedding, SemanticEmbedding, QWEN_EMBEDDING
 
 
 class CausalBackbone(nn.Module):
@@ -24,14 +24,36 @@ class CausalBackbone(nn.Module):
     def get_input_embeddings(self):
         return self.table
 
-    def forward(self, inputs_embeds, attention_mask, use_cache):
+    def forward(self, attention_mask, use_cache, inputs_embeds=None, input_ids=None):
+        if inputs_embeds is None:
+            inputs_embeds = self.table(input_ids)
         self.inputs = inputs_embeds
         self.mask = attention_mask
         return SimpleNamespace(last_hidden_state=inputs_embeds.cumsum(1))
 
 
+class TokenBatch(dict):
+    @property
+    def attention_mask(self):
+        return self["attention_mask"]
+
+    def to(self, device):
+        return TokenBatch({key: value.to(device) for key, value in self.items()})
+
+
 class StubTokenizer:
     eos_token_id = 11
+
+    def __init__(self):
+        self.texts = []
+
+    def __call__(self, texts, *, padding, truncation, return_tensors):
+        assert padding and not truncation and return_tensors == "pt"
+        self.texts.extend(texts)
+        # One token per character and a final token, with right padding.
+        rows = [torch.tensor([1] * len(text) + [self.eos_token_id]) for text in texts]
+        ids = nn.utils.rnn.pad_sequence(rows, batch_first=True)
+        return TokenBatch(input_ids=ids, attention_mask=ids.ne(0).long())
 
     def encode(self, text, add_special_tokens):
         assert not add_special_tokens
@@ -76,17 +98,28 @@ class TemplateTest(unittest.TestCase):
         expected = vocab[1:6].sum(0) + vocab[11] + torch.stack([ids[0] + ids[1], ids[2]])
         torch.testing.assert_close(vectors, F.normalize(expected, dim=-1))
 
+    def test_full_item_and_history_and_padded_readout(self):
+        semantic = SemanticEmbedding(self.backbone, self.tokens)
+        item = "x" * 600
+        history = prepare.ITEM_SEPARATOR.join(["abc" * 5] * 50)
+        vectors = semantic.encode([item, history, "abc"])
+        self.assertEqual(self.backbone.mask.sum(1).tolist(), [601, 849, 4])
+        self.assertEqual(semantic.longest_input, 849)
+        torch.testing.assert_close(vectors[2], semantic.encode(["abc"])[0])
+        self.assertEqual(semantic.longest_input, 849)
+
+    def test_qwen_context_warning_does_not_truncate(self):
+        self.backbone.name_or_path = QWEN_EMBEDDING
+        semantic = SemanticEmbedding(self.backbone, self.tokens)
+        with self.assertWarnsRegex(RuntimeWarning, "32769 tokens"):
+            semantic.encode(["a" * 32768])
+        self.assertEqual(self.backbone.mask.size(1), 32769)
+
     def test_new_and_legacy_checkpoints_and_semantic_boundaries(self):
         with TemporaryDirectory() as folder, patch.object(
             prepare, "load_embedding_model", return_value=(self.backbone, self.tokens, "test")
-        ), patch.object(prepare, "SemanticEmbedding") as semantic:
-            calls = []
-
-            def record_texts(texts):
-                calls.extend(texts)
-                return torch.ones(len(texts), 4)
-
-            semantic.return_value.encode.side_effect = record_texts
+        ):
+            calls = self.tokens.texts
             args = prepare.parse_args(["warmup", "--data-dir", folder, "--epochs", "0", "--id-capacity", "5"])
             train = {1: [(1, 10), (2, 20), (3, 30)]}
             device = torch.device("cpu")
@@ -112,4 +145,6 @@ class TemplateTest(unittest.TestCase):
                 self.assertEqual(artifact["semantic_separator"], boundary)
                 self.assertEqual(calls[:3], [f"title: {i}\ndescription: abc" for i in self.items])
                 self.assertIn(boundary.join(calls[:2]), calls)
-                self.assertEqual(artifact["semantic_max_tokens"], 512)
+                self.assertFalse(artifact["semantic_truncation"])
+                self.assertNotIn("semantic_max_tokens", artifact)
+                self.assertFalse(hasattr(args, "semantic_max_tokens"))

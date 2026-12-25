@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+import warnings
 
 import torch
 from torch import nn
@@ -11,6 +12,8 @@ from torch.utils.checkpoint import checkpoint
 
 
 QWEN_EMBEDDING = "Qwen/Qwen3-Embedding-4B"
+# The model card documents 32K; the tokenizer advertises a different length.
+QWEN_CONTEXT_LENGTH = 32768
 BEHAVIOR_PREFIX = "Find behavioral correlations from the customer's interaction sequence:"
 BEHAVIOR_SUFFIX = "Conclude the customer's interest."
 
@@ -24,7 +27,7 @@ def load_embedding_model(name, revision, device):
     model = AutoModel.from_pretrained(name, revision=revision, torch_dtype=dtype)
     model.to(device).requires_grad_(False).eval()
     revision = getattr(model.config, "_commit_hash", None) or revision
-    tokenizer = AutoTokenizer.from_pretrained(name, revision=revision, truncation_side="left")
+    tokenizer = AutoTokenizer.from_pretrained(name, revision=revision)
     return model, tokenizer, revision
 
 
@@ -128,17 +131,25 @@ class BehavioralEmbedding(nn.Module):
 
 
 class SemanticEmbedding:
-    def __init__(self, backbone, tokenizer, max_tokens):
+    def __init__(self, backbone, tokenizer):
         self.backbone = backbone.requires_grad_(False).eval()
         self.tokenizer = tokenizer
-        self.max_tokens = max_tokens
+        self.longest_input = 0
 
     @torch.inference_mode()
     def encode(self, texts):
         device = self.backbone.get_input_embeddings().weight.device
-        batch = self.tokenizer(
-            texts, padding=True, truncation=True, max_length=self.max_tokens, return_tensors="pt"
-        ).to(device)
+        batch = self.tokenizer(texts, padding=True, truncation=False, return_tensors="pt")
+        length = batch.attention_mask.size(1)
+        if (self.longest_input <= QWEN_CONTEXT_LENGTH < length
+                and getattr(self.backbone, "name_or_path", None) == QWEN_EMBEDDING):
+            warnings.warn(
+                f"Semantic input has {length} tokens, beyond the documented 32K context of "
+                f"{QWEN_EMBEDDING}. Encoding without truncation may exhaust GPU memory.",
+                RuntimeWarning, stacklevel=2,
+            )
+        self.longest_input = max(self.longest_input, length)
+        batch = batch.to(device)
         hidden = self.backbone(**batch, use_cache=False).last_hidden_state
         positions = torch.arange(hidden.size(1), device=device)
         last = positions.masked_fill(batch.attention_mask == 0, -1).amax(dim=1)

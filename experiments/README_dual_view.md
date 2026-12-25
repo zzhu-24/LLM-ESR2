@@ -60,7 +60,8 @@ bash experiments/dual_view.bash "$DATASET" --gpu_id "$GPU" --check_path full_s42
 
 - `warmup` 的窗口至多包含 100 次交互。输入前 99 个物品，标签向后移动一位，最长为 10 + 99 + 7 = 116 个位置。启用 `--ntp-eos` 时末尾再加一个 EOS。仅物品位置计算下一物品损失，因果注意力下后缀不影响前面物品的预测。
 - `export` 从检查点读取前后缀，保留最近 50 个物品，在后缀之后追加 EOS，并在该位置读取行为用户向量。最长为 10 + 50 + 7 + 1 = 68 个位置。自定义提示词时按实际分词长度计数。
-- 单个物品的文本字段之间使用单个换行。语义用户历史按时间顺序拼接物品文本，相邻物品默认以空行（`\n\n`）分隔。论文图中的 `[SEP]` 表示物品边界。`--semantic-max-tokens 512` 分别限制单个物品文本和拼接后的整段用户文本，包含分词器自动追加的末尾标记。超长从左侧截断，保留较新的文本。
+- 单个物品的文本字段之间使用单个换行。语义用户历史按时间顺序拼接最近至多 50 件物品的文本，相邻物品默认以空行（`\n\n`）分隔。论文图中的 `[SEP]` 表示物品边界。单个物品和拼接后的用户历史均保留全部词元，批内按最长输入补齐。
+- 导出日志分别报告单个物品和用户历史的最长输入。默认模型 [Qwen3-Embedding-4B](https://huggingface.co/Qwen/Qwen3-Embedding-4B) 标注的上下文长度为 32K。超过该长度时程序会发出警告并继续编码，分词器不会自动截断。长文本可能使显存不足，可先将导出批大小降至 `--batch-size 1`。
 
 **复现实验。** 新提示词需要重新运行 `warmup` 和 `export`，再使用新特征训练下游模型。为保留旧实验，请为新的 `--checkpoint`、`--artifact` 和 `--check_path` 指定独立路径，并让下游 `--dual_view_artifact` 指向新特征。旧检查点缺少后缀时按空后缀读取。只修改物品间分隔符时，可复用行为预训练检查点，从 `export` 开始重新生成特征。若需复现使用字面文本 `[SEP]` 的实验，在 `export` 时指定 `--semantic-separator '[SEP]'`。若需复现早期无提示词的模板，在 `warmup` 时指定 `--behavior-prompt "" --behavior-suffix ""`。
 
@@ -127,7 +128,7 @@ python -m data.prepare_dual_view export --data-dir "$DATA_DIR" \
   --artifact "$DATA_DIR/dual_view_id_init_features.pt"
 ```
 
-修改 `--item-fields` 或 `--semantic-max-tokens` 也需要重导出。字段配置同时影响物品语义向量和语义用户检索。若只想比较物品文本配置，可关闭协同前缀和一致性，并关闭 CF 门控，让语义检索结果不参与下游训练。
+移除原有的 512 词元截断或修改 `--item-fields` 后，需要重新运行 `export`。行为预训练检查点可以复用。字段配置同时影响物品语义向量和语义用户检索。若只想比较物品文本配置，可关闭协同前缀和一致性，并关闭 CF 门控，让语义检索结果不参与下游训练。
 
 ## 5. 常用参数
 
@@ -135,7 +136,7 @@ python -m data.prepare_dual_view export --data-dir "$DATA_DIR" \
 | --- | --- | --- |
 | 行为预训练 | `--model Qwen/Qwen3-Embedding-4B`、`--max-len 100` | `--id-capacity` 默认取 50000 和实际目录大小的较大者。 |
 | 预训练 AdamW | `--lr 1e-4`、`--weight-decay 0.01`、`--batch-size 4`、`--grad-accum-steps 8` | 等效批量 32，按实际转移数归一化，最后不足 8 批也更新。 |
-| 特征导出 | `--max-len 50`、`--behavior-k 5`、`--semantic-k 5`、`--semantic-max-tokens 512` | 导出和下游训练的最大长度和 `--aug` 要匹配。 |
+| 特征导出 | `--max-len 50`、`--behavior-k 5`、`--semantic-k 5` | 导出和下游训练的最大历史物品数和 `--aug` 要匹配。 |
 | SASRec | `--hidden_size 128`、`--num_heads 4`、`--trm_num 2`、`--ffn_size 512`、`--dropout_rate 0.2` | 主序列最大长度 50，前缀单独计数。 |
 | 协同上下文 | `--neighbor_max_len 20`、`--collab_layers 2`、`--collab_token_num 2` | 近邻保留最近 20 条交互，交叉注意力与主干均为 4 头。 |
 | 下游 AdamW | `--train_batch_size 256`、`--l2 1e-4`、`--context_lr 1e-3` | 共享参数的 `--lr` 默认有前缀时为 2e-4，无前缀时为 1e-3。 |

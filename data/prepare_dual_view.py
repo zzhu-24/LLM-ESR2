@@ -199,11 +199,13 @@ def export(args, train, valid, test, catalog, digest, device):
     )
     behavior.item_table.load_state_dict({"weight": checkpoint["weight"]})
     behavior.to(device).requires_grad_(False).eval()
-    semantic = SemanticEmbedding(backbone, tokenizer, args.semantic_max_tokens)
+    semantic = SemanticEmbedding(backbone, tokenizer)
     descriptions = item_descriptions(args, catalog)
     item_embeddings = torch.zeros((max(catalog) + 1, behavior.item_table.embedding_dim), dtype=torch.float16)
     for chunk in batches(catalog, args.batch_size):
         item_embeddings[chunk] = semantic.encode([descriptions[item] for item in chunk]).cpu().half()
+    print(f"Longest semantic item input: {semantic.longest_input} tokens", flush=True)
+    semantic.longest_input = 0
 
     examples = make_examples(train, valid, test, args.max_len, args.aug)
     ks = (args.behavior_k, args.semantic_k)
@@ -211,6 +213,7 @@ def export(args, train, valid, test, catalog, digest, device):
         examples, train, valid, behavior, semantic, descriptions, args.max_len, args.batch_size, ks,
         separator=args.semantic_separator,
     )
+    print(f"Longest semantic history input: {semantic.longest_input} tokens", flush=True)
     atomic_torch_save({
         "version": 1,
         "artifact_id": uuid4().hex,
@@ -218,7 +221,7 @@ def export(args, train, valid, test, catalog, digest, device):
         "model_name": checkpoint["model_name"],
         "model_revision": revision,
         "item_fields": list(args.item_fields),
-        "semantic_max_tokens": args.semantic_max_tokens,
+        "semantic_truncation": False,
         "behavior_prompt": behavior.prompt,
         "behavior_suffix": behavior.suffix_prompt,
         "semantic_separator": args.semantic_separator,
@@ -257,7 +260,6 @@ def parse_args(argv=None):
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--grad-accum-steps", type=int, default=8)
     parser.add_argument("--max-len", type=int, help="Defaults to 100 for warmup and 50 for export")
-    parser.add_argument("--semantic-max-tokens", type=int, default=512)
     parser.add_argument("--semantic-separator", default=ITEM_SEPARATOR,
                         help="Literal separator between items in a user's text history (export only)")
     parser.add_argument("--item-fields", nargs="+", default=["title", "description", "categories"])
@@ -272,8 +274,8 @@ def parse_args(argv=None):
         parser.error("Gradient accumulation must be positive and weight decay must be nonnegative")
     if args.id_capacity is not None and args.id_capacity < 1:
         parser.error("ID capacity must be positive")
-    if args.max_len < 2 or min(args.batch_size, args.semantic_max_tokens) < 1 or args.epochs < 0:
-        parser.error("max-len must be at least two; batch, token limit and ID capacity must be positive; epochs cannot be negative")
+    if args.max_len < 2 or args.batch_size < 1 or args.epochs < 0:
+        parser.error("max-len must be at least two, batch size must be positive and epochs cannot be negative")
     if min(args.behavior_k, args.semantic_k) < 0 or args.lr <= 0 or args.logit_chunk_size < 1:
         parser.error("Top-K counts cannot be negative; learning rate and logit chunk size must be positive")
     args.interactions = args.interactions or args.data_dir / "inter_timed.txt"
