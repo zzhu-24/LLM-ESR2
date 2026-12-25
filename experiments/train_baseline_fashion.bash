@@ -6,6 +6,7 @@ export TORCH_USE_CUDA_DSA=1
 gpu_id=0
 dataset="fashion"
 seed_list=(42)
+hidden_size=${HIDDEN_SIZE:-128}
 
 # Train SASRec
 model_name="sasrec"
@@ -13,7 +14,7 @@ for seed in ${seed_list[@]}
 do
         python3 train_baseline.py --dataset ${dataset} \
                 --model_name ${model_name} \
-                --hidden_size 64 \
+                --hidden_size "${hidden_size}" \
                 --train_batch_size 128 \
                 --max_len 50 \
                 --gpu_id ${gpu_id} \
@@ -37,7 +38,7 @@ for seed in ${seed_list[@]}
 do
         python3 train_baseline.py --dataset ${dataset} \
                 --model_name ${model_name} \
-                --hidden_size 64 \
+                --hidden_size "${hidden_size}" \
                 --train_batch_size 128 \
                 --max_len 50 \
                 --gpu_id ${gpu_id} \
@@ -61,7 +62,7 @@ for seed in ${seed_list[@]}
 do
         python3 train_baseline.py --dataset ${dataset} \
                 --model_name ${model_name} \
-                --hidden_size 64 \
+                --hidden_size "${hidden_size}" \
                 --train_batch_size 128 \
                 --max_len 50 \
                 --gpu_id ${gpu_id} \
