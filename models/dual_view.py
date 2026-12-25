@@ -18,7 +18,7 @@ class DualViewSASRec(nn.Module):
         self.hidden_size = args.hidden_size
         self.register_buffer("item_embeddings", item_embeddings, persistent=False)
         embedding_dim = item_embeddings.shape[1]
-        self.adapter = nn.Linear(embedding_dim, self.hidden_size)
+        self.adapter = nn.Linear(embedding_dim + args.fusion_dim, self.hidden_size)
         self.fusion = nn.Linear(3 * embedding_dim, args.fusion_dim)
         self.cf_gate = nn.Linear(args.fusion_dim, 1)
         self.pos_emb = nn.Embedding(args.max_len + 1, self.hidden_size, padding_idx=0)
@@ -38,23 +38,38 @@ class DualViewSASRec(nn.Module):
         if state["artifact_id"] != self.artifact_id:
             raise ValueError("Use the frozen feature artifact associated with this checkpoint")
 
-    def _items(self, ids):
+    def _fuse(self, behavior, semantic):
+        dtype = self.fusion.weight.dtype
+        behavior, semantic = behavior.to(dtype), semantic.to(dtype)
+        return self.fusion(torch.cat((behavior * semantic, behavior, semantic), dim=-1))
+
+    def _items(self, ids, fusion):
+        # Linear([e_i, f_u]) = W_e e_i + W_f f_u + bias. Project each distinct item
+        # once, avoiding a [batch, pairs, negatives, 2816] concatenation.
         distinct_ids, rows = torch.unique(ids, return_inverse=True)
         semantic = F.embedding(distinct_ids, self.item_embeddings, padding_idx=0)
-        adapted = self.adapter(semantic.to(self.adapter.weight.dtype))
-        return adapted[rows]
+        width = semantic.size(-1)
+        weight = self.adapter.weight
+        items = F.linear(semantic.to(weight.dtype), weight[:, :width], self.adapter.bias)
+        shift = F.linear(fusion, weight[:, width:])
+        # Broadcast the shared shift over the item axis, if present.
+        if ids.ndim == fusion.ndim:
+            shift = shift.unsqueeze(-2)
+        return (items[rows] + shift).masked_fill(ids.eq(0).unsqueeze(-1), 0)
 
-    def _sequence_embeddings(self, ids):
+    def _sequence_embeddings(self, ids, fusion):
         positions = ids.ne(0).long().cumsum(dim=-1).masked_fill(ids == 0, 0)
-        return self.emb_dropout(self._items(ids) * self.hidden_size**0.5 + self.pos_emb(positions))
+        return self.emb_dropout(self._items(ids, fusion) * self.hidden_size**0.5 + self.pos_emb(positions))
 
-    def _encode(self, seq, context_seq=None):
+    def _encode(self, seq, fusion, context_seq=None, neighbor_features=None):
         item_valid = seq.ne(0)
-        tokens = self._sequence_embeddings(seq)
+        tokens = self._sequence_embeddings(seq, fusion)
         prefix_len = 0
         input_mask = item_valid
         if self.collab_tokens is not None and context_seq is not None and context_seq.size(1):
-            memory = self._sequence_embeddings(context_seq).flatten(1, 2)
+            # Each neighbor uses its own snapshot, even when retrieved in both views.
+            context_fusion = self._fuse(*neighbor_features.unbind(dim=-2))
+            memory = self._sequence_embeddings(context_seq, context_fusion).flatten(1, 2)
             memory_valid = context_seq.flatten(1).ne(0)
             prefix = self.collab_tokens(memory, memory_valid)
             prefix_len = prefix.size(1)
@@ -68,20 +83,22 @@ class DualViewSASRec(nn.Module):
         readout = hidden[torch.arange(len(seq), device=seq.device), last_item.clamp_min(0) + prefix_len]
         return readout.masked_fill(last_item[:, None] < 0, 0)
 
-    def get_user_emb(self, seq, context_seq, **kwargs):
-        return self._encode(seq, context_seq)
+    def get_user_emb(self, seq, context_seq, u_behavior, u_semantic, neighbor_features, **kwargs):
+        return self._encode(seq, self._fuse(u_behavior, u_semantic), context_seq, neighbor_features)
 
-    def predict(self, seq, item_indices, context_seq, **kwargs):
-        users = self.get_user_emb(seq, context_seq)
-        return (self._items(item_indices) * users[:, None, :]).sum(dim=-1)
+    def predict(self, seq, item_indices, context_seq, u_behavior, u_semantic, neighbor_features, **kwargs):
+        fusion = self._fuse(u_behavior, u_semantic)
+        users = self._encode(seq, fusion, context_seq, neighbor_features)
+        return (self._items(item_indices, fusion) * users[:, None, :]).sum(dim=-1)
 
-    def _consistency_loss(self, users, neighbor_seq, neighbor_views):
+    def _consistency_loss(self, users, neighbor_seq, neighbor_views, neighbor_features):
         sample_ids, neighbor_ids = neighbor_views.any(dim=-1).nonzero(as_tuple=True)
         if not sample_ids.numel():
             return users.new_zeros(2), 0
         neighbor_context = torch.no_grad() if self.args.detach_neighbors else nullcontext()
         with neighbor_context:
-            neighbors = self._encode(neighbor_seq[sample_ids, neighbor_ids])
+            features = neighbor_features[sample_ids, neighbor_ids]
+            neighbors = self._encode(neighbor_seq[sample_ids, neighbor_ids], self._fuse(*features.unbind(1)))
         per_neighbor = (users[sample_ids] - neighbors).square().mean(dim=-1)
         # A shared neighbor is encoded once but contributes to both view-specific means.
         membership = neighbor_views[sample_ids, neighbor_ids].to(users.dtype)
@@ -91,16 +108,17 @@ class DualViewSASRec(nn.Module):
         losses = per_user.sum(0) / counts.gt(0).sum(0).clamp_min(1)
         return losses, sample_ids.numel()
 
-    def _cf_loss(self, behavior, semantic, pairs, weights, negatives):
+    def _cf_loss(self, behavior, semantic, fusion, pairs, weights, negatives):
         pair_mask = weights.gt(0) & negatives.ne(0).any(dim=-1)
         sample_ids, pair_ids = pair_mask.nonzero(as_tuple=True)
         if not sample_ids.numel():
             return behavior.new_zeros(()), 0, None
 
-        pair_vectors = F.normalize(self._items(pairs[sample_ids, pair_ids]).float(), dim=-1)
+        pair_fusion = fusion[sample_ids]
+        pair_vectors = F.normalize(self._items(pairs[sample_ids, pair_ids], pair_fusion).float(), dim=-1)
         left, right = pair_vectors.unbind(dim=1)
         neg_ids = negatives[sample_ids, pair_ids]
-        neg_vectors = F.normalize(self._items(neg_ids).float(), dim=-1)
+        neg_vectors = F.normalize(self._items(neg_ids, pair_fusion).float(), dim=-1)
         positive_logits = (left * right).sum(dim=-1) / self.args.cf_temperature
         negative_logits = (left[:, None, :] * neg_vectors).sum(dim=-1) / self.args.cf_temperature
         negative_logits = negative_logits.masked_fill(neg_ids == 0, -torch.inf)
@@ -119,16 +137,16 @@ class DualViewSASRec(nn.Module):
 
         if self.args.disable_cf_gate:
             return per_user.mean(), sample_ids.numel(), None
-        behavior, semantic = behavior[eligible], semantic[eligible]
+        # Single-view ablations affect the gate only, never the shared adapter.
+        gate_fusion = fusion[eligible]
         if self.args.cf_gate_view == "behavior":
-            semantic = torch.zeros_like(semantic)
+            gate_fusion = self._fuse(behavior[eligible], torch.zeros_like(semantic[eligible]))
         elif self.args.cf_gate_view == "semantic":
-            behavior = torch.zeros_like(behavior)
-        fusion = self.fusion(torch.cat((behavior - semantic, behavior, semantic), dim=-1))
-        gate_logits = self.cf_gate(fusion).squeeze(-1).float()
+            gate_fusion = self._fuse(torch.zeros_like(behavior[eligible]), semantic[eligible])
+        gate_logits = self.cf_gate(gate_fusion).squeeze(-1).float()
         gate = gate_logits.sigmoid()
         if self.args.cf_gate_reduction == "normalized":
-            loss = (F.logsigmoid(gate_logits).softmax(dim=0) * per_user).sum()
+            loss = (gate * per_user).sum() / (gate.sum() + 1e-8)
         else:
             target = self.args.cf_gate_target
             loss = (gate * per_user).mean() + self.args.cf_gate_penalty * (gate.mean() - target).square()
@@ -136,21 +154,22 @@ class DualViewSASRec(nn.Module):
 
     def forward(
         self, seq, pos, neg, context_seq, neighbor_seq, u_behavior, u_semantic,
-        cf_pairs, cf_weights, cf_neg, neighbor_views, **kwargs,
+        cf_pairs, cf_weights, cf_neg, neighbor_views, neighbor_features, **kwargs,
     ):
-        users = self.get_user_emb(seq, context_seq)
-        positive = (users * self._items(pos)).sum(dim=-1)
-        negative = (users[:, None, :] * self._items(neg)).sum(dim=-1)
+        fusion = self._fuse(u_behavior, u_semantic)
+        users = self._encode(seq, fusion, context_seq, neighbor_features)
+        positive = (users * self._items(pos, fusion)).sum(dim=-1)
+        negative = (users[:, None, :] * self._items(neg, fusion)).sum(dim=-1)
         rec = F.binary_cross_entropy_with_logits(positive, torch.ones_like(positive))
         rec = rec + F.binary_cross_entropy_with_logits(negative, torch.zeros_like(negative))
 
         view_losses, neighbor_count = users.new_zeros(2), 0
         if self.args.lambda_behavior or self.args.lambda_semantic:
-            view_losses, neighbor_count = self._consistency_loss(users, neighbor_seq, neighbor_views)
+            view_losses, neighbor_count = self._consistency_loss(users, neighbor_seq, neighbor_views, neighbor_features)
         consistency = self.args.lambda_behavior * view_losses[0] + self.args.lambda_semantic * view_losses[1]
         cf, pair_count, gate = users.new_zeros(()), 0, None
         if self.args.lambda_cf:
-            cf, pair_count, gate = self._cf_loss(u_behavior, u_semantic, cf_pairs, cf_weights, cf_neg)
+            cf, pair_count, gate = self._cf_loss(u_behavior, u_semantic, fusion, cf_pairs, cf_weights, cf_neg)
 
         self.loss_metrics = {
             "rec": rec.detach(),

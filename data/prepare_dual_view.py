@@ -130,7 +130,8 @@ def build_snapshot_features(
         }
         for phase, rows in examples.items()
     }
-    result["train"]["views"] = torch.zeros((len(examples["train"]), 2, width), dtype=torch.float16)
+    # Index both views by the exact visible history, including evaluation and neighbor snapshots.
+    history_views = [torch.zeros(2, width, dtype=torch.float16)]
 
     for phases, include_valid in ((("train", "valid"), False), (("test",), True)):
         timelines = {user: deque(maxlen=max_len) for user in users}
@@ -166,6 +167,7 @@ def build_snapshot_features(
                         history_rows[key] = len(history_items)
                         history_items.append(pad_history(history, max_len))
                         history_users.append(user)
+                        history_views.append(active_views[:, users[user]].half())
                     active_ids[users[user]] = history_rows[key]
 
             for chunk in batches(list(group), batch_size):
@@ -178,11 +180,9 @@ def build_snapshot_features(
                 for row, (_, phase, idx, _) in enumerate(chunk):
                     result[phase]["history_row"][idx] = active_ids[indices[row]]
                     result[phase]["neighbor_rows"][idx] = neighbors[row]
-                    if phase == "train":
-                        result[phase]["views"][idx] = query[:, row]
         print(f"Exported neighbor features for {', '.join(phases)}", flush=True)
 
-    return result, torch.tensor(history_users), torch.from_numpy(np.stack(history_items))
+    return result, torch.tensor(history_users), torch.from_numpy(np.stack(history_items)), torch.stack(history_views)
 
 
 def export(args, train, valid, test, catalog, digest, device):
@@ -209,13 +209,13 @@ def export(args, train, valid, test, catalog, digest, device):
 
     examples = make_examples(train, valid, test, args.max_len, args.aug)
     ks = (args.behavior_k, args.semantic_k)
-    features, history_users, history_items = build_snapshot_features(
+    features, history_users, history_items, history_views = build_snapshot_features(
         examples, train, valid, behavior, semantic, descriptions, args.max_len, args.batch_size, ks,
         separator=args.semantic_separator,
     )
     print(f"Longest semantic history input: {semantic.longest_input} tokens", flush=True)
     atomic_torch_save({
-        "version": 1,
+        "version": 2,
         "artifact_id": uuid4().hex,
         "interactions_digest": digest,
         "model_name": checkpoint["model_name"],
@@ -232,6 +232,7 @@ def export(args, train, valid, test, catalog, digest, device):
         "item_embeddings": item_embeddings,
         "history_users": history_users,
         "history_items": history_items,
+        "history_views": history_views,
         "features": features,
     }, args.artifact)
 

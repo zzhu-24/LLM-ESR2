@@ -41,15 +41,17 @@ class DualViewDataset(Dataset):
         self.features = artifact["features"][phase]
         self.history_items = artifact["history_items"]
         self.history_users = artifact["history_users"]
+        self.history_views = artifact["history_views"]
         self.behavior_k = artifact["ks"][0]
         self.graph = graph
         self.training = phase == "train"
         self.neg_count = args.train_neg if self.training else args.test_neg
         if not self.training and args.do_emb:
             self.neg_count = 0
-        self.var_name = ["seq", "pos", "neg", "user_id", "cutoff", "context_seq"]
+        self.var_name = ["seq", "pos", "neg", "user_id", "cutoff", "context_seq",
+                         "u_behavior", "u_semantic", "neighbor_features"]
         if self.training:
-            self.var_name += ["neighbor_seq", "neighbor_views", "u_behavior", "u_semantic",
+            self.var_name += ["neighbor_seq", "neighbor_views",
                               "cf_pairs", "cf_weights", "cf_neg"]
 
     def __len__(self):
@@ -69,7 +71,7 @@ class DualViewDataset(Dataset):
                 padded_rows[slots[user]] = row
             views[slots[user], int(rank >= self.behavior_k)] = True
         histories = self.history_items[padded_rows, -self.args.neighbor_max_len:].long()
-        return histories, views
+        return histories, views, padded_rows
 
     def _cf_inputs(self, sample):
         args = self.args
@@ -113,7 +115,7 @@ class DualViewDataset(Dataset):
 
         history_row = self.features["history_row"][index]
         neighbors = self.features["neighbor_rows"][index]
-        histories, membership = self._history_batch(neighbors)
+        histories, membership, neighbor_rows = self._history_batch(neighbors)
         source = self.args.dual_view_context
         if source == "none":
             context = histories[:0]
@@ -122,17 +124,19 @@ class DualViewDataset(Dataset):
         else:
             keep = membership[:, int(source == "semantic")]
             context = histories.masked_fill(~keep[:, None], 0)
+        views = self.history_views[history_row].float()
+        if not self.training or not (self.args.lambda_behavior or self.args.lambda_semantic):
+            neighbor_rows = neighbor_rows[:context.size(0)]
         values = (
             self.history_items[history_row].long(),
             sample.target,
             np.asarray(negatives, dtype=np.int64),
             sample.user,
             sample.cutoff,
-            context,
+            context, views[0], views[1], self.history_views[neighbor_rows],
         )
         if self.training:
-            views = self.features["views"][index].float()
-            values += (histories, membership, views[0], views[1], *self._cf_inputs(sample))
+            values += (histories, membership, *self._cf_inputs(sample))
         return values
 
 
@@ -145,7 +149,9 @@ class DualViewGenerator(Generator):
         interactions = load_interactions(interactions_path)
         self.artifact = torch.load(artifact_path, map_location="cpu", weights_only=True, mmap=True)
         artifact = self.artifact
-        if artifact["version"] != 1 or artifact["interactions_digest"] != interaction_digest(interactions_path):
+        if artifact.get("version") != 2 or "history_views" not in artifact:
+            raise ValueError("User-conditioned adapters require v2 features. Re-run prepare_dual_view export.")
+        if artifact["interactions_digest"] != interaction_digest(interactions_path):
             raise ValueError("Re-export dual-view features for the current timestamped interactions")
         if artifact["max_len"] != args.max_len or artifact["augment"] != args.aug:
             raise ValueError("Match --max_len and --aug to the dual-view feature export")

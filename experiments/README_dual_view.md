@@ -1,6 +1,12 @@
 # 双视图协同序列推荐实验
 
-`llmesr_dual_view` 使用 LLM 编码的物品语义向量作为共享 Adapter 的输入。目标用户从行为和语义空间分别检索近邻，近邻历史可压缩为 SASRec 前缀。最后一个有效历史物品位置的输出用于下一项 BCE、候选排序与单跳近邻 MSE。I2I CF loss 用训练共现图的边监督 Adapter 输出的物品向量，Fusion 门控控制用户样本的权重。
+`llmesr_dual_view` 将物品语义向量与双视角用户融合向量共同输入共享 Adapter。目标用户从行为和语义空间分别检索近邻，近邻历史可压缩为 SASRec 前缀。最后一个有效历史物品位置的输出用于下一项 BCE、候选排序与单跳近邻 MSE。I2I CF loss 用训练共现图的边监督 Adapter 输出的物品向量，Fusion 门控控制用户样本的权重。
+
+**用户条件与特征版本**
+
+- 由行为向量 b、语义向量 s 组成 [b ⊙ s, b, s]，经线性层得到 256 维 f。共享 Adapter 将 [物品语义向量, f] 从 2816 维映射为 128 维。代码将同一权重矩阵按输入分块计算，避免物化批量负样本的拼接张量。
+- 目标用户的历史、打分候选及物品对比学习的正负样本都使用目标用户的 f。近邻记忆及一致性分支使用对应近邻在同一预测时点的 f。单视角门控只改变生成 g 的输入。关闭协同监督后，推荐损失仍训练融合层。
+- 版本 2 的特征按历史快照保存两路向量，训练、验证和测试共用相同接口。旧版本特征缺少验证和测试向量，需复用行为预训练检查点重新执行 export。旧版下游权重输入维度不同，请使用新路径重新训练下游模型，保留原有检查点及结果。
 
 ## 1. 准备环境和数据
 
@@ -45,7 +51,8 @@ bash experiments/dual_view.bash "$DATASET" --gpu_id "$GPU" --check_path full_s42
 
 默认产物是 `$DATA_DIR/dual_view_warmup.pt` 和 `$DATA_DIR/dual_view_features.pt`。检查点在 `saved/<dataset>/llmesr_dual_view/<check_path>/pytorch_model.bin`，`--do_emb` 在同目录写出 `dual_view_user_embeddings.pt`，包含用户 ID、预测时点和向量。评估、续训和向量导出需要同一份特征文件和匹配的模型尺寸、上下文参数。使用自定义导出路径时，下游通过 `--dual_view_artifact PATH` 指定文件。续训可以用 `--keepon --keepon_path full_s42 --check_path continued_s42`。
 
-如果之前导出的近邻为 10+10，旧特征会继续使用原有近邻数。可复用原预训练检查点，用 5+5 重新导出至新文件并通过 `--dual_view_artifact` 指定。要同时使用新的预训练参数，请从 warmup 开始。新模型的隐藏维度、前馈层和交叉注意力层数已变更，请用独立的 `--check_path` 训练。复评旧版默认检查点需保留原特征并指定 `--hidden_size 64 --fusion_dim 64 --ffn_size 64 --num_heads 1 --collab_layers 1 --neighbor_max_len 50`。
+从旧版迁移时请重新导出版本 2 特征，默认每个视角检索 5 名近邻。复评旧版下游检查点时，请使用产生该检查点的代码版本和原始特征。
+
 
 ### 行为提示词与语义分隔符
 
@@ -92,7 +99,7 @@ bash experiments/dual_view.bash "$DATASET" --gpu_id "$GPU" \
 | I2I 等权边 | `--cf_edge_weight uniform` | 旧版共现采样，正对等权 |
 | I2I 原始计数 | `--cf_edge_weight count` | 按旧版共现计数加权 |
 | I2I 对数计数 | `--cf_edge_weight log_count` | 复用原对数共现边权 |
-| 门控只读行为或语义 | `--cf_gate_view behavior` 或 `--cf_gate_view semantic` | 固定近邻和物品表示，只消融 Fusion 输入 |
+| 门控只读行为或语义 | `--cf_gate_view behavior` 或 `--cf_gate_view semantic` | 固定近邻和物品表示，只消融门控分支的输入 |
 | 仅协同前缀 | `--lambda_cf 0 --lambda_consistency 0` | 与仅 BCE 比较近邻历史的前缀作用 |
 | 仅一致性 | `--lambda_cf 0 --dual_view_context none` | 与仅 BCE 比较近邻 MSE |
 | 前缀只用一路 | `--dual_view_context behavior` 或 `--dual_view_context semantic` | 固定一致性近邻，切换前缀使用的视图 |
@@ -128,7 +135,7 @@ python -m data.prepare_dual_view export --data-dir "$DATA_DIR" \
   --artifact "$DATA_DIR/dual_view_id_init_features.pt"
 ```
 
-移除原有的 512 词元截断或修改 `--item-fields` 后，需要重新运行 `export`。行为预训练检查点可以复用。字段配置同时影响物品语义向量和语义用户检索。若只想比较物品文本配置，可关闭协同前缀和一致性，并关闭 CF 门控，让语义检索结果不参与下游训练。
+移除原有的 512 词元截断或修改 `--item-fields` 后，需要重新运行 `export`。行为预训练检查点可以复用。字段配置同时影响物品语义向量和语义用户检索。关闭协同前缀、一致性和 CF 门控后，语义用户向量仍参与物品适配。
 
 ## 5. 常用参数
 
